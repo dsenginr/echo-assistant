@@ -32,6 +32,7 @@ pub enum BackendKind {
     ChatgptDotCall,
     ModularPipeline,
     Loopback,
+    Muse,
 }
 
 impl BackendKind {
@@ -40,6 +41,7 @@ impl BackendKind {
             Self::ChatgptDotCall => "chatgpt-dot-call",
             Self::ModularPipeline => "modular-pipeline",
             Self::Loopback => "loopback",
+            Self::Muse => "muse",
         }
     }
 }
@@ -246,10 +248,32 @@ impl MuseChat {
     }
 }
 
-/// The Muse link (`dotdot muse ...`; the voice backend itself is M5).
+/// How the Muse voice backend conducts a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MuseMode {
+    /// Spoken Q&A turns: WAV voice note -> Muse reply -> MP3 TTS.
+    #[default]
+    Turns,
+    /// Realtime full-duplex voice call (M8).
+    Realtime,
+}
+
+impl MuseMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Turns => "turns",
+            Self::Realtime => "realtime",
+        }
+    }
+}
+
+/// Muse voice backend and link settings (`backend = "muse"` and `dotdot muse ...`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MuseConfig {
+    /// Voice session mode (`"turns"` or `"realtime"`).
+    pub mode: MuseMode,
     /// Directory of `identity.json`, `pairing.json` and `dot.json`.
     pub state_dir: String,
     /// Environment variable (or `.env` entry) holding the SDK token.
@@ -258,17 +282,42 @@ pub struct MuseConfig {
     pub model_id: String,
     pub model_name: String,
     pub chat: MuseChat,
+    /// Optional `device` hint sent with voice turns (`"mcu-wearable"` asks Muse
+    /// for short plain spoken sentences; empty string turns the hint off).
+    pub spoken_hint: String,
+    /// Optional path to a custom Markdown `device.guide` (<= 4096 bytes); built-in when empty.
+    pub guide_path: String,
+    pub vad_rms_threshold: f64,
+    pub vad_silence_ms: u64,
+    pub max_utterance_sec: f64,
+    pub no_speech_timeout_sec: f64,
+    pub follow_up_sec: f64,
+    pub still_working_after_sec: f64,
+    pub max_turn_sec: f64,
+    /// Allowlisted `link.invoke` commands (M6).
+    pub commands: Vec<String>,
 }
 
 impl Default for MuseConfig {
     fn default() -> Self {
         Self {
+            mode: MuseMode::Turns,
             state_dir: crate::muse::state::DEFAULT_STATE_DIR.to_string(),
             sdk_token_env: "MUSE_SDK_TOKEN".to_string(),
             display_name: crate::muse::service::DEFAULT_DISPLAY_NAME.to_string(),
             model_id: crate::muse::service::DEFAULT_MODEL_ID.to_string(),
             model_name: crate::muse::service::DEFAULT_MODEL_NAME.to_string(),
             chat: MuseChat::Dedicated,
+            spoken_hint: "mcu-wearable".to_string(),
+            guide_path: String::new(),
+            vad_rms_threshold: 450.0,
+            vad_silence_ms: 900,
+            max_utterance_sec: 30.0,
+            no_speech_timeout_sec: 6.0,
+            follow_up_sec: 5.0,
+            still_working_after_sec: 20.0,
+            max_turn_sec: 90.0,
+            commands: Vec::new(),
         }
     }
 }
@@ -285,6 +334,33 @@ impl MuseConfig {
         if self.display_name.trim().is_empty() {
             return Err(bad("display_name must not be empty"));
         }
+        if !self.vad_rms_threshold.is_finite() || self.vad_rms_threshold <= 0.0 {
+            return Err(bad("vad_rms_threshold must be > 0"));
+        }
+        if self.vad_silence_ms == 0 {
+            return Err(bad("vad_silence_ms must be > 0"));
+        }
+        if !self.max_utterance_sec.is_finite()
+            || self.max_utterance_sec <= 0.0
+            || self.max_utterance_sec > 60.0
+        {
+            return Err(bad("max_utterance_sec must be in (0, 60]"));
+        }
+        if !self.no_speech_timeout_sec.is_finite() || self.no_speech_timeout_sec <= 0.0 {
+            return Err(bad("no_speech_timeout_sec must be > 0"));
+        }
+        if !self.follow_up_sec.is_finite() || self.follow_up_sec < 0.0 {
+            return Err(bad("follow_up_sec must be >= 0"));
+        }
+        if !self.still_working_after_sec.is_finite() || self.still_working_after_sec < 0.0 {
+            return Err(bad("still_working_after_sec must be >= 0"));
+        }
+        if !self.max_turn_sec.is_finite() || self.max_turn_sec <= 0.0 {
+            return Err(bad("max_turn_sec must be > 0"));
+        }
+        if self.commands.iter().any(|c| c.trim().is_empty()) {
+            return Err(bad("commands entries must not be empty"));
+        }
         crate::muse::link::check_model(&self.model_id, &self.model_name, None)
             .map_err(|e| ConfigError::Validation(format!("backends.muse: {e}")))?;
         Ok(())
@@ -293,6 +369,41 @@ impl MuseConfig {
     /// `state_dir` with `~/` expanded.
     pub fn state_path(&self) -> PathBuf {
         expand_tilde(&self.state_dir)
+    }
+
+    /// Optional `device` hint for spoken replies (`None` when disabled).
+    pub fn spoken_hint(&self) -> Option<&str> {
+        let trimmed = self.spoken_hint.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    /// Load the custom `device.guide` if `guide_path` is configured, or fall
+    /// back to the built-in guide.
+    pub fn resolve_guide(&self) -> Result<String, String> {
+        let trimmed = self.guide_path.trim();
+        if trimmed.is_empty() {
+            return Ok(crate::muse::service::DEFAULT_GUIDE.to_string());
+        }
+        let path = expand_tilde(trimmed);
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "failed to read backends.muse.guide_path {}: {e}",
+                path.display()
+            )
+        })?;
+        crate::muse::link::check_model(&self.model_id, &self.model_name, Some(&text)).map_err(
+            |e| {
+                format!(
+                    "invalid backends.muse.guide_path {}: {e}",
+                    path.display()
+                )
+            },
+        )?;
+        Ok(text)
     }
 
     /// The SDK token, if one is configured (`None` when it is not set).
@@ -666,24 +777,64 @@ mod tests {
     fn muse_config_defaults_and_overrides() {
         let cfg = AppConfig::default();
         let m = &cfg.backends.muse;
+        assert_eq!(m.mode, MuseMode::Turns);
         assert_eq!(m.state_dir, "/var/lib/dotdot/muse");
         assert_eq!(m.sdk_token_env, "MUSE_SDK_TOKEN");
         assert_eq!(m.model_id, "dotdot-echo-dot-2");
         assert_eq!(m.model_name, "Echo Dot (2nd gen) running dotdot");
         assert_eq!(m.chat, MuseChat::Dedicated);
+        assert_eq!(m.spoken_hint(), Some("mcu-wearable"));
+        assert_eq!(m.vad_rms_threshold, 450.0);
+        assert_eq!(m.vad_silence_ms, 900);
+        assert_eq!(m.max_utterance_sec, 30.0);
+        assert_eq!(m.no_speech_timeout_sec, 6.0);
+        assert_eq!(m.follow_up_sec, 5.0);
+        assert_eq!(m.still_working_after_sec, 20.0);
+        assert_eq!(m.max_turn_sec, 90.0);
+        assert!(m.commands.is_empty());
         assert!(cfg.validate().is_ok());
 
         let dir = tempdir().unwrap();
         let p = dir.path().join("c.toml");
         std::fs::write(
             &p,
-            "[backends.muse]\nstate_dir = \"/tmp/muse\"\nchat = \"main\"\ndisplay_name = \"Kitchen\"\n",
+            r#"
+[bridge]
+backend = "muse"
+
+[backends.muse]
+mode = "turns"
+state_dir = "/tmp/muse"
+chat = "main"
+display_name = "Kitchen"
+spoken_hint = ""
+vad_rms_threshold = 500.0
+vad_silence_ms = 750
+max_utterance_sec = 25.0
+no_speech_timeout_sec = 4.5
+follow_up_sec = 3.0
+still_working_after_sec = 15.0
+max_turn_sec = 60.0
+commands = ["dot.stop", "dot.get_volume"]
+"#,
         )
         .unwrap();
         let cfg = AppConfig::load(&p).unwrap();
+        assert_eq!(cfg.bridge.backend, BackendKind::Muse);
+        assert_eq!(cfg.bridge.backend.as_str(), "muse");
+        assert_eq!(cfg.backends.muse.mode, MuseMode::Turns);
         assert_eq!(cfg.backends.muse.chat, MuseChat::Main);
         assert_eq!(cfg.backends.muse.state_path(), PathBuf::from("/tmp/muse"));
         assert_eq!(cfg.backends.muse.display_name, "Kitchen");
+        assert_eq!(cfg.backends.muse.spoken_hint(), None);
+        assert_eq!(cfg.backends.muse.vad_rms_threshold, 500.0);
+        assert_eq!(cfg.backends.muse.vad_silence_ms, 750);
+        assert_eq!(cfg.backends.muse.max_utterance_sec, 25.0);
+        assert_eq!(cfg.backends.muse.no_speech_timeout_sec, 4.5);
+        assert_eq!(cfg.backends.muse.follow_up_sec, 3.0);
+        assert_eq!(cfg.backends.muse.still_working_after_sec, 15.0);
+        assert_eq!(cfg.backends.muse.max_turn_sec, 60.0);
+        assert_eq!(cfg.backends.muse.commands, vec!["dot.stop", "dot.get_volume"]);
     }
 
     #[test]
@@ -692,11 +843,20 @@ mod tests {
         for (i, body) in [
             "[backends.muse]\nnope = 1\n",
             "[backends.muse]\nchat = \"elsewhere\"\n",
+            "[backends.muse]\nmode = \"bogus\"\n",
             "[backends.muse]\nmodel_id = \"has space\"\n",
             "[backends.muse]\nmodel_id = \"muse-thing\"\n",
             "[backends.muse]\nmodel_name = \"say \\\"hi\\\"\"\n",
             "[backends.muse]\nstate_dir = \"\"\n",
             "[backends.muse]\ndisplay_name = \" \"\n",
+            "[backends.muse]\nvad_rms_threshold = 0.0\n",
+            "[backends.muse]\nvad_silence_ms = 0\n",
+            "[backends.muse]\nmax_utterance_sec = 65.0\n",
+            "[backends.muse]\nno_speech_timeout_sec = 0.0\n",
+            "[backends.muse]\nfollow_up_sec = -1.0\n",
+            "[backends.muse]\nstill_working_after_sec = -1.0\n",
+            "[backends.muse]\nmax_turn_sec = 0.0\n",
+            "[backends.muse]\ncommands = [\"\"]\n",
         ]
         .iter()
         .enumerate()

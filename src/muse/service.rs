@@ -275,17 +275,26 @@ pub struct LinkServe<H: CommandHandler> {
     handler: Arc<H>,
     dial: Dial,
     options: ConnectOptions,
+    active: watch::Sender<Option<LinkSession>>,
 }
 
 impl<H: CommandHandler> LinkServe<H> {
     pub fn new(handler: Arc<H>) -> Self {
+        let (active, _) = watch::channel(None);
         Self {
             handler,
             dial: Dial::Production {
                 custom_server_hosts: server_hosts::custom_server_hosts(),
             },
             options: ConnectOptions::default(),
+            active,
         }
+    }
+
+    /// Watch the currently registered [`LinkSession`] (`None` while connecting
+    /// or disconnected). Voice turns reuse this session instead of reconnecting.
+    pub fn active_session(&self) -> watch::Receiver<Option<LinkSession>> {
+        self.active.subscribe()
     }
 
     /// Dial `ws://host_port` instead of the Noise host. For tests against a
@@ -349,6 +358,7 @@ impl<H: CommandHandler> Serve for LinkServe<H> {
         let watcher = {
             let session = session.clone();
             let registered_at = registered_at.clone();
+            let active = self.active.clone();
             tokio::spawn(async move {
                 if session
                     .wait_registered(Duration::from_secs(365 * 24 * 3600))
@@ -356,6 +366,7 @@ impl<H: CommandHandler> Serve for LinkServe<H> {
                     .is_ok()
                 {
                     *registered_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+                    let _ = active.send(Some(session));
                     tracing::info!("registered with Muse");
                 }
             })
@@ -365,6 +376,8 @@ impl<H: CommandHandler> Serve for LinkServe<H> {
             () = stop.stopped() => session.stop().await,
         };
         watcher.abort();
+        let _ = watcher.await;
+        let _ = self.active.send(None);
         let lasted = registered_at
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -891,6 +904,12 @@ impl<A: Account, S: Serve> Service<A, S> {
 }
 
 impl<A: Account, H: CommandHandler> Service<A, LinkServe<H>> {
+    /// Watch the currently registered [`LinkSession`] (`None` while unpaired,
+    /// connecting, or reconnecting).
+    pub fn active_session(&self) -> watch::Receiver<Option<LinkSession>> {
+        self.serve.active_session()
+    }
+
     /// Connect once and wait for the registration: a session for a one-shot
     /// command. Do not run it beside a running service: Muse knows the device
     /// by one node id.

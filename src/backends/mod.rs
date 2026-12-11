@@ -1,6 +1,7 @@
 pub mod chatgpt_dot;
 pub mod loopback;
 pub mod modular;
+pub mod muse;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -56,5 +57,6 @@ pub fn create_backend(config: AppConfig, dotenv_path: Option<PathBuf>) -> Arc<dy
         BackendKind::ModularPipeline => {
             Arc::new(modular::ModularPipelineBackend::new(config, dotenv_path))
         }
+        BackendKind::Muse => Arc::new(muse::MuseBackend::new(config, dotenv_path)),
     }
 }
