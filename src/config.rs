@@ -388,6 +388,10 @@ pub struct DeployConfig {
     pub remote_dir: String,
     pub satellite_binary_path: String,
     pub sherpa_lib_path: String,
+    /// Optional local Muse state directory (`identity.json` and `pairing.json`)
+    /// to copy to `[backends.muse] state_dir` on the Dot (fallback when pairing
+    /// on another Linux host).
+    pub muse_state_dir: String,
 }
 
 impl Default for DeployConfig {
@@ -398,6 +402,7 @@ impl Default for DeployConfig {
             remote_dir: "/var/lib/dotdot".to_string(),
             satellite_binary_path: String::new(),
             sherpa_lib_path: String::new(),
+            muse_state_dir: String::new(),
         }
     }
 }
