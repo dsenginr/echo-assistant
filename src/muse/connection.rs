@@ -194,6 +194,12 @@ fn quote(s: &str, extra_safe: &str) -> String {
     out
 }
 
+/// Percent-encode like JavaScript's `encodeURIComponent` (the SDK's
+/// `quote(s, safe="-_.!~*'()")`).
+pub(crate) fn quote_component(s: &str) -> String {
+    quote(s, URI_COMPONENT_SAFE)
+}
+
 /// A voice app id is fixed for the whole connection: a positive int64, or
 /// `hatch-web`. Returns the canonical text.
 pub fn validate_app_id(app_id: &str) -> Result<String, ConnectError> {

@@ -44,7 +44,7 @@ use tokio::task::JoinSet;
 
 use super::connection::{
     ConnectError, ConnectOptions, Connection, Endpoint, HttpStream, HttpStreamOptions,
-    REQUEST_TIMEOUT, RequestError, StreamLimits, StreamingRequest,
+    REQUEST_TIMEOUT, RequestError, StreamLimits, StreamingRequest, quote_component,
 };
 use super::envelope::{Header, ServiceType};
 use super::transport::{
@@ -67,7 +67,6 @@ pub const DEVICE_GUIDE_MAX_BYTES: usize = 4096;
 /// Keeps a non-JSON reply's text to this many characters, like the SDK.
 const MAX_REPLY_TEXT_CHARS: usize = 2000;
 /// Matches JavaScript's `encodeURIComponent`, as the firmware does.
-const URI_COMPONENT_SAFE: &str = "-_.!~*'()";
 const COMMAND_FAILED: &str = "command failed";
 
 // ---------------------------------------------------------------------------
@@ -459,23 +458,6 @@ pub fn describe_result(result: &Value) -> String {
         );
     }
     "ok".into()
-}
-
-/// Percent-encode like JavaScript's `encodeURIComponent` (the connection
-/// module keeps its own copy private).
-fn quote_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric()
-            || b"_.-~".contains(&b)
-            || URI_COMPONENT_SAFE.as_bytes().contains(&b)
-        {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// The SDK's `_http_headers`: the caller's headers, a fresh `x-request-id`
