@@ -47,6 +47,11 @@ pub trait VoiceBackend: Send + Sync {
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;
+    /// Silence any currently ringing local alert (e.g. a Muse timer or alarm).
+    /// Returns `true` if an alert was ringing and was silenced.
+    fn silence_alert(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
 

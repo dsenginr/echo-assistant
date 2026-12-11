@@ -409,6 +409,8 @@ pub struct ServiceConfig {
     pub version: String,
     /// The `device.guide` (`None`: the device has none).
     pub guide: Option<String>,
+    /// The `commands_v2` object advertised in `link.register` (default `{}`).
+    pub commands: Value,
     /// Lifts the server allowlist (`DOTDOT_MUSE_CUSTOM_SERVER_HOSTS=1`).
     pub custom_server_hosts: bool,
     api_root_for_tests: Option<String>,
@@ -424,6 +426,7 @@ impl ServiceConfig {
             model_name: DEFAULT_MODEL_NAME.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             guide: Some(DEFAULT_GUIDE.to_string()),
+            commands: json!({}),
             custom_server_hosts: server_hosts::custom_server_hosts(),
             api_root_for_tests: None,
         }
@@ -577,7 +580,7 @@ impl<A: Account, S: Serve> Service<A, S> {
             identity.node_id(),
             self.config.display_name.clone(),
             self.config.version.clone(),
-            json!({}),
+            self.config.commands.clone(),
             self.config.model_id.clone(),
             self.config.model_name.clone(),
         )?;

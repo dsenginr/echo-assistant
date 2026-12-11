@@ -220,6 +220,24 @@ Setting `backend = "muse"` under `[bridge]` runs `MuseBackend` (`VoiceBackend`),
 4. **Follow-up window:** after all queued replies finish playing, returns to `Listening` for `follow_up_sec` (default 5 s). Speaking again starts another turn in the same chat; silence ends the session (`Idle`).
 5. **Cancel & errors:** pressing the button during `Thinking` or `Speaking` (`stop_call`) aborts the turn and TTS tasks (dropping the `TtsStream` resets the HTTP-over-Noise stream), retires observed IDs into `ReplayScope` so late events are dropped, and returns to `Idle`. Errors emit `BackendEvent::Error`, the `"error"` earcon, and `SessionState::Error`, and log the failing step without logging tokens, audio, transcripts, or reply text.
 
+## Allowlisted Dot commands (`src/muse/commands.rs`)
+
+Muse's reach on the Dot is restricted to an explicit allowlist (`[backends.muse] commands`, defaulting to all 9 built-in `dot.*` commands; setting `commands = []` disables all commands except `device.guide`). Unknown commands are rejected at config load time and refused at runtime (`command not allowed`). There is no shell access, no arbitrary file access, and no command can open the microphone or override mute.
+
+| Command | Parameters | Behaviour |
+|---|---|---|
+| `dot.stop` | none | Stops active speaking/thinking turn and silences any ringing timer or alarm |
+| `dot.get_volume` | none | Reads current speaker volume (`0..100`) from `/run/biscuit-audio/volume` |
+| `dot.set_volume` | `volume` (`0..100`) | Writes `volume N` to `/run/biscuit-audio/control` |
+| `dot.timer_start` | `duration_sec` (`1..86400`), optional `label` | Persists a countdown timer in `schedules.json` (survives reboots); rings with the `"alarm"` earcon and ring animation (respecting mute LED) until silenced by the Action button or `dot.stop` |
+| `dot.timer_list` | none | Lists active and ringing timers |
+| `dot.timer_cancel` | `id`, `label`, or `all: true` | Cancels matching timers and clears ringing if none remain |
+| `dot.alarm_set` | `time_unix` or local `hour` (`0..23`) + `minute` (`0..59`), optional `label` | Persists a wall-clock alarm in `schedules.json` (requires a synced clock >= 2026) |
+| `dot.alarm_list` | none | Lists scheduled and ringing alarms |
+| `dot.alarm_delete` | `id`, `label`, or `all: true` | Deletes matching alarms |
+
+All commands run on the persistent Muse link whether or not a voice turn is active, so requests from the Muse phone app work too. Pressing the Action button while a timer or alarm is ringing silences the alert immediately without opening the microphone.
+
 ## Setup
 
 1. Pair the Dot (see **Pairing** below) and verify with `dotdot muse status --live`.

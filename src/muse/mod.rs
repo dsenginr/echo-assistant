@@ -8,6 +8,7 @@ pub mod api;
 pub mod ask;
 pub mod ble;
 pub mod cli;
+pub mod commands;
 pub mod connection;
 pub mod envelope;
 pub mod framing;

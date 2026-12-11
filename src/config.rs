@@ -317,7 +317,7 @@ impl Default for MuseConfig {
             follow_up_sec: 5.0,
             still_working_after_sec: 20.0,
             max_turn_sec: 90.0,
-            commands: Vec::new(),
+            commands: crate::muse::commands::default_allowlist(),
         }
     }
 }
@@ -358,8 +358,12 @@ impl MuseConfig {
         if !self.max_turn_sec.is_finite() || self.max_turn_sec <= 0.0 {
             return Err(bad("max_turn_sec must be > 0"));
         }
-        if self.commands.iter().any(|c| c.trim().is_empty()) {
-            return Err(bad("commands entries must not be empty"));
+        for cmd in &self.commands {
+            if !crate::muse::commands::is_known_command(cmd) {
+                return Err(ConfigError::Validation(format!(
+                    "backends.muse.commands contains unknown command `{cmd}`"
+                )));
+            }
         }
         crate::muse::link::check_model(&self.model_id, &self.model_name, None)
             .map_err(|e| ConfigError::Validation(format!("backends.muse: {e}")))?;
@@ -381,12 +385,12 @@ impl MuseConfig {
         }
     }
 
-    /// Load the custom `device.guide` if `guide_path` is configured, or fall
-    /// back to the built-in guide.
+    /// Load the custom `device.guide` if `guide_path` is configured, or build
+    /// the default guide reflecting the enabled command allowlist.
     pub fn resolve_guide(&self) -> Result<String, String> {
         let trimmed = self.guide_path.trim();
         if trimmed.is_empty() {
-            return Ok(crate::muse::service::DEFAULT_GUIDE.to_string());
+            return Ok(crate::muse::commands::build_device_guide(&self.commands));
         }
         let path = expand_tilde(trimmed);
         let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -785,7 +789,7 @@ mod tests {
         assert_eq!(m.follow_up_sec, 5.0);
         assert_eq!(m.still_working_after_sec, 20.0);
         assert_eq!(m.max_turn_sec, 90.0);
-        assert!(m.commands.is_empty());
+        assert_eq!(m.commands, crate::muse::commands::default_allowlist());
         assert!(cfg.validate().is_ok());
 
         let dir = tempdir().unwrap();
@@ -854,6 +858,7 @@ commands = ["dot.stop", "dot.get_volume"]
             "[backends.muse]\nstill_working_after_sec = -1.0\n",
             "[backends.muse]\nmax_turn_sec = 0.0\n",
             "[backends.muse]\ncommands = [\"\"]\n",
+            "[backends.muse]\ncommands = [\"shell.exec\"]\n",
         ]
         .iter()
         .enumerate()
