@@ -471,10 +471,8 @@ impl SessionRuntime for LiveMuseRuntime {
             svc_cfg.guide = Some(guide);
             svc_cfg.commands = commands_v2_schema(&muse_cfg.commands);
 
-            let service =
-                MuseService::new(svc_cfg, identity, account, LinkServe::new(handler)).map_err(
-                    |e| BackendError::Runtime(format!("Muse service config invalid: {e}")),
-                )?;
+            let service = MuseService::new(svc_cfg, identity, account, LinkServe::new(handler))
+                .map_err(|e| BackendError::Runtime(format!("Muse service config invalid: {e}")))?;
             let active_rx = service.active_session();
             let stop = service.stop_handle();
 

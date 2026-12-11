@@ -259,8 +259,12 @@ impl NuraVolumeControl {
 
 impl VolumeControl for NuraVolumeControl {
     fn get_volume(&self) -> Result<u8, String> {
-        let raw = std::fs::read_to_string(&self.volume_path)
-            .map_err(|e| format!("could not read volume ({}): {e}", self.volume_path.display()))?;
+        let raw = std::fs::read_to_string(&self.volume_path).map_err(|e| {
+            format!(
+                "could not read volume ({}): {e}",
+                self.volume_path.display()
+            )
+        })?;
         let trimmed = raw.trim();
         let val = trimmed
             .parse::<u8>()
@@ -982,7 +986,9 @@ impl DotCommandHandler {
             None | Some(Value::Null) => None,
             Some(v) => match v.as_u64() {
                 Some(ts) => Some(ts),
-                None => return err_json("`time_unix` must be a positive Unix timestamp in seconds"),
+                None => {
+                    return err_json("`time_unix` must be a positive Unix timestamp in seconds");
+                }
             },
         };
         let hour = match params.get("hour") {
@@ -1373,7 +1379,10 @@ mod tests {
         h.clock.store(SANE_NOW + 20, Ordering::SeqCst);
         h.alerts.poll_once().await;
 
-        let stop_res = h.handler.run_command(CMD_STOP.into(), json!({}), None).await;
+        let stop_res = h
+            .handler
+            .run_command(CMD_STOP.into(), json!({}), None)
+            .await;
         assert_eq!(
             stop_res,
             json!({"ok": true, "payload": {"stopped_speech": true, "silenced_alerts": 1}})
