@@ -23,7 +23,7 @@ use crate::satellite::hardware::{
     ActionButtonWatcher, EarconPlayer, MuteWatcher, RingController, SpeakerPlayback,
 };
 use crate::satellite::jitter::{AudioJitterBuffer, DEFAULT_MAX_FRAMES, DEFAULT_PREFILL_FRAMES};
-use crate::satellite::wakeword::start_wake_word_worker;
+use crate::satellite::wakeword::{WakeDetection, split_preroll_frames, start_wake_word_worker};
 
 const BACKOFF_INITIAL_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 30_000;
@@ -74,7 +74,7 @@ impl SatelliteDaemon {
             None
         };
 
-        let (wake_tx, mut wake_rx) = mpsc::channel::<String>(16);
+        let (wake_tx, mut wake_rx) = mpsc::channel::<WakeDetection>(16);
         let wake_handle = if sat.enable_wake_word {
             start_wake_word_worker(sat, is_muted.clone(), is_call_active.clone(), wake_tx)
         } else {
@@ -180,7 +180,7 @@ impl SatelliteDaemon {
         is_call_active: &Arc<AtomicBool>,
         mute_rx: &mut watch::Receiver<bool>,
         button_rx: &mut mpsc::Receiver<()>,
-        wake_rx: &mut mpsc::Receiver<String>,
+        wake_rx: &mut mpsc::Receiver<WakeDetection>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         let sat = &self.config.satellite;
@@ -219,8 +219,9 @@ impl SatelliteDaemon {
         let mut session_state = SessionState::Idle;
         let mut local_trigger_armed_until: Option<Instant> = None;
         let mut local_call_started_at: Option<Instant> = None;
+        let mut pending_preroll: Option<Vec<u8>> = None;
         let mut uplink_task: Option<JoinHandle<()>> = None;
-        let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(256);
         let mut uplink_seq: u32 = 0;
         let mut last_rx_at = Instant::now();
         let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
@@ -267,6 +268,7 @@ impl SatelliteDaemon {
                     let muted = *mute_rx.borrow_and_update();
                     info!(muted, "Hardware mute changed");
                     if muted {
+                        pending_preroll = None;
                         stop_uplink_capture(&mut uplink_task);
                     } else if session_state.is_active()
                         && local_call_started_at.is_some()
@@ -286,6 +288,7 @@ impl SatelliteDaemon {
                 }
                 Some(()) = button_rx.recv() => {
                     info!("Action button pressed; sending toggle trigger");
+                    pending_preroll = None;
                     if !session_state.is_active() {
                         local_trigger_armed_until = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
                     }
@@ -297,17 +300,24 @@ impl SatelliteDaemon {
                         break Err(err.into());
                     }
                 }
-                Some(keyword) = wake_rx.recv() => {
+                Some(detection) = wake_rx.recv() => {
                     if is_muted.load(Ordering::Acquire) {
-                        debug!(%keyword, "Ignoring wake word while hardware muted");
+                        debug!(keyword = %detection.keyword, "Ignoring wake word while hardware muted");
                         continue;
                     }
                     if session_state.is_active() {
-                        debug!(%keyword, "Ignoring wake word during active call");
+                        debug!(keyword = %detection.keyword, "Ignoring wake word during active call");
                         continue;
                     }
-                    info!(%keyword, "Wake word detected; sending start trigger");
+                    info!(
+                        keyword = %detection.keyword,
+                        preroll_bytes = detection.preroll_pcm.len(),
+                        "Wake word detected; sending start trigger"
+                    );
                     local_trigger_armed_until = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
+                    if !detection.preroll_pcm.is_empty() {
+                        pending_preroll = Some(detection.preroll_pcm);
+                    }
                     let msg = ControlMessage::Trigger {
                         action: TriggerAction::Start,
                         source: TriggerSource::WakeWord,
@@ -359,6 +369,7 @@ impl SatelliteDaemon {
                                         None,
                                         &mut local_trigger_armed_until,
                                         &mut local_call_started_at,
+                                        &mut pending_preroll,
                                         is_muted,
                                         is_call_active,
                                         ring,
@@ -376,6 +387,7 @@ impl SatelliteDaemon {
                                         reason.as_deref(),
                                         &mut local_trigger_armed_until,
                                         &mut local_call_started_at,
+                                        &mut pending_preroll,
                                         is_muted,
                                         is_call_active,
                                         ring,
@@ -442,6 +454,7 @@ fn update_session_state(
     reason: Option<&str>,
     local_trigger_armed_until: &mut Option<Instant>,
     local_call_started_at: &mut Option<Instant>,
+    pending_preroll: &mut Option<Vec<u8>>,
     is_muted: &Arc<AtomicBool>,
     is_call_active: &Arc<AtomicBool>,
     ring: &RingController,
@@ -477,6 +490,21 @@ fn update_session_state(
             if local_call_started_at.is_none() {
                 *local_call_started_at = Some(Instant::now());
             }
+            if next == SessionState::Listening
+                && !is_muted.load(Ordering::Acquire)
+                && let Some(preroll) = pending_preroll.take()
+            {
+                let frames = split_preroll_frames(&preroll, frame_bytes);
+                debug!(
+                    frames = frames.len(),
+                    "Flushing local wake-word pre-roll to uplink"
+                );
+                for frame in frames {
+                    if uplink_tx.try_send(frame).is_err() {
+                        break;
+                    }
+                }
+            }
             if !is_muted.load(Ordering::Acquire) && uplink_task.is_none() {
                 *uplink_task = Some(spawn_uplink_capture(
                     call_sock_path.to_string(),
@@ -486,6 +514,7 @@ fn update_session_state(
                 ));
             }
         } else {
+            *pending_preroll = None;
             warn!(
                 state = next.as_str(),
                 "Ignoring unsolicited active bridge state without local trigger; keeping mic closed"
@@ -494,6 +523,7 @@ fn update_session_state(
     } else {
         *local_call_started_at = None;
         *local_trigger_armed_until = None;
+        *pending_preroll = None;
         stop_uplink_capture(uplink_task);
         let _ = playback_tx.try_send(PlaybackCommand::Stop);
     }

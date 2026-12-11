@@ -1,7 +1,9 @@
-use std::collections::HashSet;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::config::SatelliteConfig;
+use crate::config::{MuseWakeWordSensitivity, SatelliteConfig, WakeWordEngine};
 use crate::protocol::DEFAULT_SAMPLE_RATE;
 
 /// 100 ms at 16 kHz mono PCM16.
@@ -22,11 +24,23 @@ pub const KWS_CHUNK_SAMPLES: usize = 1600;
 pub const KWS_CHUNK_BYTES: usize = KWS_CHUNK_SAMPLES * 2;
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(2);
 pub const SENTENCEPIECE_UNDERLINE: char = '\u{2581}'; // '▁'
+/// Maximum external `.pte` wake-word model size (`_MAX_MODEL_BYTES` in SDK `wakeword.py`).
+pub const MAX_MUSE_MODEL_BYTES: usize = 4 * 1024 * 1024;
+/// Return code of `ww_runner_feed` on detection (`WW_EVENT_WAKE`).
+const WW_EVENT_WAKE: c_int = 1;
+/// Max frames passed per native `ww_runner_feed` call (1 second at 16 kHz).
+const MUSE_WW_MAX_FRAMES: usize = 16_000;
 
 const DEFAULT_LIB_PATHS: &[&str] = &[
     "/var/lib/dotdot/lib/libsherpa-onnx-c-api.so",
     "/usr/local/lib/libsherpa-onnx-c-api.so",
     "/usr/lib/libsherpa-onnx-c-api.so",
+];
+
+const DEFAULT_MUSE_WW_LIB_PATHS: &[&str] = &[
+    "/var/lib/dotdot/lib/libmuse_wakeword.so",
+    "/usr/local/lib/libmuse_wakeword.so",
+    "/usr/lib/libmuse_wakeword.so",
 ];
 
 #[derive(Debug, Error)]
@@ -65,8 +79,109 @@ pub enum WakeWordError {
     SpotterCreateFailed,
     #[error("SherpaOnnxCreateKeywordStream returned NULL")]
     StreamCreateFailed,
+    #[error("libmuse_wakeword.so not found (searched: {searched})")]
+    MuseLibraryNotFound { searched: String },
+    #[error("invalid Muse wake-word model {path}: {detail}")]
+    MuseModelInvalid { path: PathBuf, detail: String },
+    #[error("ww_runner_create returned NULL (model or runner unavailable)")]
+    MuseRunnerCreateFailed,
     #[error("string contains interior NUL byte: {0}")]
     InteriorNul(#[from] std::ffi::NulError),
+}
+
+// ---------------------------------------------------------------------------
+// Local Pre-Roll Ring Buffer (never leaves RAM unless wake word fires)
+// ---------------------------------------------------------------------------
+
+/// Event emitted when the on-device wake-word detector fires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeDetection {
+    pub keyword: String,
+    /// Recent 16 kHz mono s16le PCM captured from `assistant.sock` immediately
+    /// before/around detection, handed to the uplink only after local detection.
+    pub preroll_pcm: Vec<u8>,
+}
+
+/// Bounded ring buffer keeping the last `max_bytes` of 16 kHz mono PCM16.
+///
+/// Privacy invariant: cleared immediately on mute, active call, or disconnect;
+/// snapshotted only after a verified local wake-word detection.
+#[derive(Debug, Clone)]
+pub struct PreRollRing {
+    max_bytes: usize,
+    buf: VecDeque<u8>,
+}
+
+impl PreRollRing {
+    pub fn from_ms(preroll_ms: u32, sample_rate: u32) -> Self {
+        let bytes_per_sec = (sample_rate as usize) * 2;
+        let max_bytes = ((bytes_per_sec * (preroll_ms as usize)) / 1000) & !1;
+        Self {
+            max_bytes,
+            buf: VecDeque::with_capacity(max_bytes),
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub fn push(&mut self, pcm: &[u8]) {
+        if self.max_bytes == 0 || pcm.is_empty() {
+            return;
+        }
+        if pcm.len() >= self.max_bytes {
+            self.buf.clear();
+            let start = pcm.len() - self.max_bytes;
+            self.buf.extend(&pcm[start..]);
+            return;
+        }
+        let overflow = (self.buf.len() + pcm.len()).saturating_sub(self.max_bytes);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(pcm);
+    }
+
+    /// Take all buffered bytes (clearing the ring so audio is never replayed).
+    pub fn take_all(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.buf.len());
+        let (a, b) = self.buf.as_slices();
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        self.buf.clear();
+        out
+    }
+}
+
+/// Split raw pre-roll PCM bytes into fixed `frame_bytes` uplink frames
+/// (zero-padding a trailing partial frame, if any).
+pub fn split_preroll_frames(pcm: &[u8], frame_bytes: usize) -> Vec<Vec<u8>> {
+    if pcm.is_empty() || frame_bytes == 0 {
+        return Vec::new();
+    }
+    let mut frames = Vec::with_capacity(pcm.len().div_ceil(frame_bytes));
+    for chunk in pcm.chunks(frame_bytes) {
+        let mut frame = Vec::with_capacity(frame_bytes);
+        frame.extend_from_slice(chunk);
+        if frame.len() < frame_bytes {
+            frame.resize(frame_bytes, 0);
+        }
+        frames.push(frame);
+    }
+    frames
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1101,292 @@ impl Drop for SherpaKwsEngine {
 }
 
 // ---------------------------------------------------------------------------
+// Meta "Hey Muse" Native Wake Word (`libmuse_wakeword.so`)
+//
+// Ported from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
+// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): linux/src/musegadget/wakeword.py.
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// Licensed under the Apache License, Version 2.0. See NOTICE.
+// ---------------------------------------------------------------------------
+
+/// `ww_config_t` in `esp32/components/muse_wakeword/include/ww_runner.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MuseWwConfig {
+    model: *const c_void,
+    model_len: usize,
+    sample_rate_hz: u32,
+    sensitivity: c_int,
+    vad: c_int,
+}
+
+type FnWwRunnerCreate = unsafe extern "C" fn(*const MuseWwConfig) -> *mut c_void;
+type FnWwRunnerDestroy = unsafe extern "C" fn(*mut c_void);
+type FnWwRunnerReset = unsafe extern "C" fn(*mut c_void);
+type FnWwRunnerFeed = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int;
+type FnWwRunnerOk = unsafe extern "C" fn(*mut c_void) -> bool;
+
+struct MuseWakeWordApi {
+    lib_path: PathBuf,
+    _lib: Library,
+    create: FnWwRunnerCreate,
+    destroy: FnWwRunnerDestroy,
+    reset: FnWwRunnerReset,
+    feed: FnWwRunnerFeed,
+    ok: FnWwRunnerOk,
+}
+
+fn muse_wakeword_lib_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(raw) = std::env::var("MUSE_WAKEWORD_LIBRARY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            out.push(if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().map_or(p.clone(), |cwd| cwd.join(p))
+            });
+            return out;
+        }
+    }
+    for path in DEFAULT_MUSE_WW_LIB_PATHS {
+        out.push(PathBuf::from(path));
+    }
+    out
+}
+
+/// Read an optional external `.pte` model file safely through one non-blocking
+/// open (rejecting FIFOs/devices, empty files, and files over 4 MiB).
+pub fn read_muse_model(path: &Path) -> Result<Vec<u8>, WakeWordError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| WakeWordError::MuseModelInvalid {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| WakeWordError::MuseModelInvalid {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
+    if !meta.is_file() {
+        return Err(WakeWordError::MuseModelInvalid {
+            path: path.to_path_buf(),
+            detail: "not a regular file".to_string(),
+        });
+    }
+    let mut data = Vec::new();
+    file.by_ref()
+        .take((MAX_MUSE_MODEL_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|e| WakeWordError::MuseModelInvalid {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
+    if data.is_empty() {
+        return Err(WakeWordError::MuseModelInvalid {
+            path: path.to_path_buf(),
+            detail: "empty model file".to_string(),
+        });
+    }
+    if data.len() > MAX_MUSE_MODEL_BYTES {
+        return Err(WakeWordError::MuseModelInvalid {
+            path: path.to_path_buf(),
+            detail: format!(
+                "larger than the {} MiB limit",
+                MAX_MUSE_MODEL_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+    Ok(data)
+}
+
+impl MuseWakeWordApi {
+    fn load() -> Result<Self, WakeWordError> {
+        let candidates = muse_wakeword_lib_candidates();
+        let mut searched = Vec::new();
+        for path in candidates {
+            searched.push(path.display().to_string());
+            if !path.is_file() {
+                continue;
+            }
+            let lib = unsafe { Library::new(&path) }.map_err(|e| WakeWordError::LibraryLoad {
+                path: path.clone(),
+                detail: e.to_string(),
+            })?;
+            let create: FnWwRunnerCreate = load_symbol(&lib, &path, b"ww_runner_create\0")?;
+            let destroy: FnWwRunnerDestroy = load_symbol(&lib, &path, b"ww_runner_destroy\0")?;
+            let reset: FnWwRunnerReset = load_symbol(&lib, &path, b"ww_runner_reset\0")?;
+            let feed: FnWwRunnerFeed = load_symbol(&lib, &path, b"ww_runner_feed\0")?;
+            let ok: FnWwRunnerOk = load_symbol(&lib, &path, b"ww_runner_ok\0")?;
+            return Ok(Self {
+                lib_path: path,
+                _lib: lib,
+                create,
+                destroy,
+                reset,
+                feed,
+                ok,
+            });
+        }
+        Err(WakeWordError::MuseLibraryNotFound {
+            searched: searched.join(", "),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MuseWakeWordInfo {
+    pub lib_path: PathBuf,
+    pub sensitivity: MuseWakeWordSensitivity,
+    pub external_model: Option<PathBuf>,
+}
+
+/// Validate that Meta's `libmuse_wakeword.so` loads cleanly (and any configured
+/// external `.pte` model file is readable and within the 4 MiB limit).
+pub fn validate_muse_wakeword_runtime(
+    model_path: Option<&Path>,
+    sensitivity: MuseWakeWordSensitivity,
+) -> Result<MuseWakeWordInfo, WakeWordError> {
+    if let Some(path) = model_path {
+        let _ = read_muse_model(path)?;
+    }
+    let api = MuseWakeWordApi::load()?;
+    Ok(MuseWakeWordInfo {
+        lib_path: api.lib_path,
+        sensitivity,
+        external_model: model_path.map(Path::to_path_buf),
+    })
+}
+
+struct MuseWakeWordEngine {
+    // Field order guarantees `runner` is destroyed in Drop BEFORE `_model` and `api`.
+    runner: *mut c_void,
+    _model: Option<Vec<u8>>,
+    api: MuseWakeWordApi,
+}
+
+// SAFETY: `MuseWakeWordEngine` is moved into a single dedicated OS worker thread
+// and never accessed concurrently across threads.
+unsafe impl Send for MuseWakeWordEngine {}
+
+impl MuseWakeWordEngine {
+    fn new(cfg: &SatelliteConfig) -> Result<(Self, MuseWakeWordInfo), WakeWordError> {
+        let external_path = (!cfg.wake_word_muse_model.trim().is_empty())
+            .then(|| PathBuf::from(cfg.wake_word_muse_model.trim()));
+        let model = match &external_path {
+            Some(path) => Some(read_muse_model(path)?),
+            None => None,
+        };
+        let api = MuseWakeWordApi::load()?;
+        let ww_cfg = MuseWwConfig {
+            model: model
+                .as_ref()
+                .map_or(std::ptr::null(), |b| b.as_ptr().cast::<c_void>()),
+            model_len: model.as_ref().map_or(0, Vec::len),
+            sample_rate_hz: DEFAULT_SAMPLE_RATE,
+            sensitivity: cfg.wake_word_sensitivity.as_c_int(),
+            vad: 0,
+        };
+        let runner = unsafe { (api.create)(&ww_cfg) };
+        if runner.is_null() {
+            return Err(WakeWordError::MuseRunnerCreateFailed);
+        }
+        let info = MuseWakeWordInfo {
+            lib_path: api.lib_path.clone(),
+            sensitivity: cfg.wake_word_sensitivity,
+            external_model: external_path,
+        };
+        Ok((
+            Self {
+                runner,
+                _model: model,
+                api,
+            },
+            info,
+        ))
+    }
+
+    fn reset(&mut self) {
+        unsafe { (self.api.reset)(self.runner) };
+    }
+
+    fn process_pcm_s16le(&mut self, pcm_s16le: &[u8]) -> Option<String> {
+        let usable = pcm_s16le.len() & !1;
+        if usable == 0 {
+            return None;
+        }
+        let mut fired = false;
+        let max_bytes = MUSE_WW_MAX_FRAMES * 2;
+        for chunk in pcm_s16le[..usable].chunks(max_bytes) {
+            let frames = chunk.len() / 2;
+            let event = unsafe { (self.api.feed)(self.runner, chunk.as_ptr().cast(), frames) };
+            if event == WW_EVENT_WAKE {
+                fired = true;
+            }
+            if !unsafe { (self.api.ok)(self.runner) } {
+                warn!("libmuse_wakeword inference error; resetting runner");
+                self.reset();
+                return None;
+            }
+        }
+        if fired {
+            self.reset();
+            Some("hey muse".to_string())
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for MuseWakeWordEngine {
+    fn drop(&mut self) {
+        if !self.runner.is_null() {
+            unsafe { (self.api.destroy)(self.runner) };
+            self.runner = std::ptr::null_mut();
+        }
+    }
+}
+
+enum WakeDetector {
+    Sherpa {
+        engine: SherpaKwsEngine,
+        f32_buf: Vec<f32>,
+    },
+    Muse(MuseWakeWordEngine),
+}
+
+impl WakeDetector {
+    fn reset(&mut self) {
+        match self {
+            Self::Sherpa { engine, .. } => engine.reset(),
+            Self::Muse(engine) => engine.reset(),
+        }
+    }
+
+    fn process_pcm(&mut self, pcm_s16le: &[u8]) -> Option<String> {
+        match self {
+            Self::Sherpa { engine, f32_buf } => {
+                let sample_count = pcm_s16le.len() / 2;
+                if f32_buf.len() != sample_count {
+                    f32_buf.resize(sample_count, 0.0);
+                }
+                for (dst, chunk) in f32_buf.iter_mut().zip(pcm_s16le.as_chunks::<2>().0) {
+                    let sample = i16::from_le_bytes(*chunk);
+                    *dst = sample as f32 / 32768.0;
+                }
+                engine.process_chunk(f32_buf)
+            }
+            Self::Muse(engine) => engine.process_pcm_s16le(pcm_s16le),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dedicated OS Worker Thread
 // ---------------------------------------------------------------------------
 
@@ -1012,16 +1413,16 @@ impl Drop for WakeWordHandle {
     }
 }
 
-/// Start the on-device sherpa-onnx wake-word worker thread.
+/// Start the configured on-device wake-word worker thread (`sherpa` or `muse`).
 ///
-/// Gracefully logs a warning and returns `None` if `libsherpa-onnx-c-api.so` or
-/// the model files are missing or fail to initialize, allowing the satellite to
-/// keep running with action-button triggers.
+/// Gracefully logs a warning and returns `None` if the native library or model
+/// files are missing or fail to initialize, allowing the satellite to keep
+/// running with action-button triggers.
 pub fn start_wake_word_worker(
     cfg: &SatelliteConfig,
     is_muted: Arc<AtomicBool>,
     is_call_active: Arc<AtomicBool>,
-    trigger_tx: mpsc::Sender<String>,
+    trigger_tx: mpsc::Sender<WakeDetection>,
 ) -> Option<WakeWordHandle> {
     start_wake_word_worker_with_cooldown(
         cfg,
@@ -1036,41 +1437,68 @@ pub fn start_wake_word_worker_with_cooldown(
     cfg: &SatelliteConfig,
     is_muted: Arc<AtomicBool>,
     is_call_active: Arc<AtomicBool>,
-    trigger_tx: mpsc::Sender<String>,
+    trigger_tx: mpsc::Sender<WakeDetection>,
     cooldown: Duration,
 ) -> Option<WakeWordHandle> {
-    let (mut engine, runtime_info) = match SherpaKwsEngine::new(cfg) {
-        Ok(pair) => pair,
-        Err(err) => {
-            warn!(
-                error = %err,
-                model_dir = %cfg.wake_word_model,
-                "Wake-word engine unavailable; continuing without on-device wake word"
-            );
-            return None;
-        }
+    let mut detector = match cfg.wake_word_engine {
+        WakeWordEngine::Sherpa => match SherpaKwsEngine::new(cfg) {
+            Ok((engine, runtime_info)) => {
+                info!(
+                    lib = %runtime_info.lib_path.display(),
+                    version = %runtime_info.version,
+                    abi = %runtime_info.abi_layout,
+                    phrase = %cfg.wake_word_phrase,
+                    preroll_ms = cfg.wake_word_preroll_ms,
+                    assistant_mic_sock = %cfg.assistant_mic_sock,
+                    "On-device sherpa-onnx wake-word detector ready"
+                );
+                WakeDetector::Sherpa {
+                    engine,
+                    f32_buf: vec![0.0_f32; KWS_CHUNK_SAMPLES],
+                }
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    model_dir = %cfg.wake_word_model,
+                    "Wake-word engine unavailable; continuing without on-device wake word"
+                );
+                return None;
+            }
+        },
+        WakeWordEngine::Muse => match MuseWakeWordEngine::new(cfg) {
+            Ok((engine, info_ww)) => {
+                info!(
+                    lib = %info_ww.lib_path.display(),
+                    sensitivity = info_ww.sensitivity.as_str(),
+                    preroll_ms = cfg.wake_word_preroll_ms,
+                    assistant_mic_sock = %cfg.assistant_mic_sock,
+                    "On-device Hey Muse wake-word detector ready"
+                );
+                WakeDetector::Muse(engine)
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Muse wake-word engine unavailable; continuing without on-device wake word"
+                );
+                return None;
+            }
+        },
     };
-
-    info!(
-        lib = %runtime_info.lib_path.display(),
-        version = %runtime_info.version,
-        abi = %runtime_info.abi_layout,
-        phrase = %cfg.wake_word_phrase,
-        assistant_mic_sock = %cfg.assistant_mic_sock,
-        "On-device sherpa-onnx wake-word detector ready"
-    );
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let sock_path = PathBuf::from(&cfg.assistant_mic_sock);
+    let preroll_ms = cfg.wake_word_preroll_ms;
 
     let thread = std::thread::Builder::new()
         .name("dotdot-kws".to_string())
         .spawn(move || {
             let mut stream: Option<UnixStream> = None;
             let mut pcm_buf = Vec::with_capacity(KWS_CHUNK_BYTES);
-            let mut f32_buf = vec![0.0_f32; KWS_CHUNK_SAMPLES];
             let mut read_buf = [0u8; KWS_CHUNK_BYTES];
+            let mut preroll = PreRollRing::from_ms(preroll_ms, DEFAULT_SAMPLE_RATE);
             let mut paused = false;
             let mut warned_sock = false;
             let mut last_trigger: Option<Instant> = None;
@@ -1085,7 +1513,8 @@ pub fn start_wake_word_worker_with_cooldown(
                     }
                     stream = None;
                     pcm_buf.clear();
-                    engine.reset();
+                    preroll.clear();
+                    detector.reset();
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -1128,7 +1557,8 @@ pub fn start_wake_word_worker_with_cooldown(
                         debug!(path = %sock_path.display(), "Assistant mic socket EOF; reconnecting");
                         stream = None;
                         pcm_buf.clear();
-                        engine.reset();
+                        preroll.clear();
+                        detector.reset();
                         std::thread::sleep(Duration::from_millis(200));
                         continue;
                     }
@@ -1148,7 +1578,8 @@ pub fn start_wake_word_worker_with_cooldown(
                         );
                         stream = None;
                         pcm_buf.clear();
-                        engine.reset();
+                        preroll.clear();
+                        detector.reset();
                         std::thread::sleep(Duration::from_millis(200));
                         continue;
                     }
@@ -1162,17 +1593,16 @@ pub fn start_wake_word_worker_with_cooldown(
                 if is_muted.load(Ordering::Acquire) || is_call_active.load(Ordering::Acquire) {
                     stream = None;
                     pcm_buf.clear();
-                    engine.reset();
+                    preroll.clear();
+                    detector.reset();
                     continue;
                 }
 
-                for (dst, chunk) in f32_buf.iter_mut().zip(pcm_buf.as_chunks::<2>().0) {
-                    let sample = i16::from_le_bytes(*chunk);
-                    *dst = sample as f32 / 32768.0;
-                }
+                preroll.push(&pcm_buf);
+                let detected = detector.process_pcm(&pcm_buf);
                 pcm_buf.clear();
 
-                if let Some(keyword) = engine.process_chunk(&f32_buf) {
+                if let Some(keyword) = detected {
                     // Privacy invariant: recheck muted / call_active immediately AFTER inference.
                     if is_muted.load(Ordering::Acquire) || is_call_active.load(Ordering::Acquire) {
                         debug!(
@@ -1180,7 +1610,8 @@ pub fn start_wake_word_worker_with_cooldown(
                             "Suppressing wake-word trigger: muted or call became active during inference"
                         );
                         stream = None;
-                        engine.reset();
+                        preroll.clear();
+                        detector.reset();
                         continue;
                     }
 
@@ -1193,8 +1624,19 @@ pub fn start_wake_word_worker_with_cooldown(
                     }
 
                     last_trigger = Some(Instant::now());
-                    info!(keyword = %keyword, "Wake word triggered");
-                    if trigger_tx.try_send(keyword).is_err() {
+                    let preroll_pcm = preroll.take_all();
+                    info!(
+                        keyword = %keyword,
+                        preroll_bytes = preroll_pcm.len(),
+                        "Wake word triggered"
+                    );
+                    if trigger_tx
+                        .try_send(WakeDetection {
+                            keyword,
+                            preroll_pcm,
+                        })
+                        .is_err()
+                    {
                         debug!("Wake-word trigger channel full or closed");
                     }
                 }
@@ -1320,5 +1762,69 @@ BC 20
 
         // Empty phrase fails cleanly.
         assert!(tokenize_keywords_phrase("   ", &vocab).is_err());
+    }
+
+    #[test]
+    fn preroll_ring_wraps_chunks_and_clears_cleanly() {
+        let mut ring = PreRollRing::from_ms(100, DEFAULT_SAMPLE_RATE);
+        assert_eq!(ring.max_bytes(), 3200); // 100 ms * 16 kHz * 2 B
+        assert!(ring.is_empty());
+
+        ring.push(&[1u8; 2000]);
+        ring.push(&[2u8; 2000]);
+        assert_eq!(ring.len(), 3200);
+        let taken = ring.take_all();
+        assert!(ring.is_empty());
+        assert_eq!(taken.len(), 3200);
+        assert!(taken[..1200].iter().all(|&b| b == 1));
+        assert!(taken[1200..].iter().all(|&b| b == 2));
+
+        // Frame chunking zero-pads partial trailing frames.
+        let frames = split_preroll_frames(&[7u8; 700], 640);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].len(), 640);
+        assert_eq!(frames[1].len(), 640);
+        assert!(frames[1][..60].iter().all(|&b| b == 7));
+        assert!(frames[1][60..].iter().all(|&b| b == 0));
+
+        // Zero-duration pre-roll keeps no audio.
+        let mut disabled = PreRollRing::from_ms(0, DEFAULT_SAMPLE_RATE);
+        disabled.push(&[9u8; 640]);
+        assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn muse_model_reader_enforces_regular_file_and_size_bounds() {
+        let dir = tempdir().unwrap();
+
+        // Missing file -> error.
+        assert!(read_muse_model(&dir.path().join("nope.pte")).is_err());
+        // Directory -> error.
+        assert!(read_muse_model(dir.path()).is_err());
+        // Empty file -> error.
+        let empty = dir.path().join("empty.pte");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_muse_model(&empty).is_err());
+        // Oversized file (> 4 MiB) -> error.
+        let big = dir.path().join("big.pte");
+        std::fs::write(&big, vec![0u8; MAX_MUSE_MODEL_BYTES + 1]).unwrap();
+        assert!(read_muse_model(&big).is_err());
+        // FIFO -> rejected without blocking.
+        let fifo = dir.path().join("pipe.pte");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_muse_model(&fifo).is_err());
+
+        // Valid regular file -> succeeds.
+        let good = dir.path().join("hey_muse.pte");
+        std::fs::write(&good, b"pte-payload").unwrap();
+        assert_eq!(read_muse_model(&good).unwrap(), b"pte-payload");
+    }
+
+    #[test]
+    fn muse_sensitivity_matches_sdk_c_enum() {
+        assert_eq!(MuseWakeWordSensitivity::Low.as_c_int(), 0);
+        assert_eq!(MuseWakeWordSensitivity::Default.as_c_int(), 1);
+        assert_eq!(MuseWakeWordSensitivity::High.as_c_int(), 2);
     }
 }

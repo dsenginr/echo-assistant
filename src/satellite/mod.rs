@@ -9,12 +9,12 @@ use anyhow::Result;
 use tokio::sync::watch;
 use tracing::info;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, WakeWordEngine};
 use crate::satellite::daemon::SatelliteDaemon;
 use crate::satellite::hardware::{
     DEFAULT_EARCON_BINARY, MuteWatcher, find_input_device, find_playback_binary,
 };
-use crate::satellite::wakeword::validate_sherpa_runtime;
+use crate::satellite::wakeword::{validate_muse_wakeword_runtime, validate_sherpa_runtime};
 
 /// BlueZ's main configuration, where `[GATT] ExchangeMTU` is read.
 pub const BLUEZ_MAIN_CONF: &str = "/etc/bluetooth/main.conf";
@@ -180,19 +180,44 @@ pub fn run_satellite_check(
     if !sat.enable_wake_word {
         rows.push(("wake_word", "DISABLED", "enable_wake_word=false".into()));
     } else {
-        match validate_sherpa_runtime(Path::new(&sat.wake_word_model), &sat.wake_word_phrase) {
-            Ok(info) => rows.push((
-                "wake_word",
-                "OK",
-                format!(
-                    "sherpa-onnx ready (c-api v{}, phrase={:?}, model={}, threshold={})",
-                    info.version,
-                    sat.wake_word_phrase,
-                    sat.wake_word_model,
-                    sat.wake_word_threshold
-                ),
-            )),
-            Err(err) => rows.push(("wake_word", "MISSING", err.to_string())),
+        match sat.wake_word_engine {
+            WakeWordEngine::Sherpa => {
+                match validate_sherpa_runtime(
+                    Path::new(&sat.wake_word_model),
+                    &sat.wake_word_phrase,
+                ) {
+                    Ok(info) => rows.push((
+                        "wake_word",
+                        "OK",
+                        format!(
+                            "sherpa-onnx ready (c-api v{}, phrase={:?}, model={}, threshold={}, preroll={}ms)",
+                            info.version,
+                            sat.wake_word_phrase,
+                            sat.wake_word_model,
+                            sat.wake_word_threshold,
+                            sat.wake_word_preroll_ms
+                        ),
+                    )),
+                    Err(err) => rows.push(("wake_word", "MISSING", err.to_string())),
+                }
+            }
+            WakeWordEngine::Muse => {
+                let model = (!sat.wake_word_muse_model.trim().is_empty())
+                    .then(|| Path::new(sat.wake_word_muse_model.trim()));
+                match validate_muse_wakeword_runtime(model, sat.wake_word_sensitivity) {
+                    Ok(info) => rows.push((
+                        "wake_word",
+                        "OK",
+                        format!(
+                            "muse wakeword ready (lib={}, sensitivity={}, preroll={}ms)",
+                            info.lib_path.display(),
+                            info.sensitivity.as_str(),
+                            sat.wake_word_preroll_ms
+                        ),
+                    )),
+                    Err(err) => rows.push(("wake_word", "MISSING", err.to_string())),
+                }
+            }
         }
     }
 
