@@ -31,3 +31,10 @@ specific language governing permissions and limitations under the License.
 
 Ported files have been translated from Python (and reference C/C++) to Rust and
 modified. All other files in this repository are MIT-licensed.
+
+tests/vectors/muse/link_pairing_v5.json is a verbatim copy of
+esp32/tests/vectors/link_pairing_v5.json from the same SDK at the same commit
+(public synthetic test data), under the same Apache License, Version 2.0.
+Copyright (c) Meta Platforms, Inc. and affiliates. The other files in
+tests/vectors/muse/ are produced by running the SDK's own code (see
+tools/muse-vectors/) and are derived from it.
