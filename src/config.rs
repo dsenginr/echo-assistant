@@ -395,14 +395,8 @@ impl MuseConfig {
                 path.display()
             )
         })?;
-        crate::muse::link::check_model(&self.model_id, &self.model_name, Some(&text)).map_err(
-            |e| {
-                format!(
-                    "invalid backends.muse.guide_path {}: {e}",
-                    path.display()
-                )
-            },
-        )?;
+        crate::muse::link::check_model(&self.model_id, &self.model_name, Some(&text))
+            .map_err(|e| format!("invalid backends.muse.guide_path {}: {e}", path.display()))?;
         Ok(text)
     }
 
@@ -834,7 +828,10 @@ commands = ["dot.stop", "dot.get_volume"]
         assert_eq!(cfg.backends.muse.follow_up_sec, 3.0);
         assert_eq!(cfg.backends.muse.still_working_after_sec, 15.0);
         assert_eq!(cfg.backends.muse.max_turn_sec, 60.0);
-        assert_eq!(cfg.backends.muse.commands, vec!["dot.stop", "dot.get_volume"]);
+        assert_eq!(
+            cfg.backends.muse.commands,
+            vec!["dot.stop", "dot.get_volume"]
+        );
     }
 
     #[test]

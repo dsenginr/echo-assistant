@@ -34,9 +34,12 @@ use tracing::{debug, info, warn};
 use crate::backends::modular::{PacedDownlink, UtteranceVad, VadState, wrap_pcm_as_wav};
 use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
 use crate::config::{AppConfig, MuseChat, MuseMode};
+use crate::muse::api::ApiClient;
 use crate::muse::ask::{CLEANUP, ChatPort, EventStream, MAX_TTS_BYTES, Outgoing, REPLY_POLL};
 use crate::muse::link::{self, LinkError, LinkSession, MAX_VOICE_BYTES, Reply as LinkReply};
-use crate::muse::service::{MuseService, NoCommands, ServiceConfig, StopHandle};
+use crate::muse::service::{
+    HttpAccount, LinkServe, MuseService, NoCommands, ServiceConfig, StopHandle,
+};
 use crate::muse::state::StateStore;
 use crate::muse::turn::{MuseTurn, ReplayScope, ReplyReader, TurnOptions};
 use crate::protocol::SessionState;
@@ -248,9 +251,7 @@ pub fn resample_sinc_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<u
         } else {
             0.0
         };
-        let clamped = val
-            .round()
-            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        let clamped = val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
         out.extend_from_slice(&clamped.to_le_bytes());
     }
 
@@ -380,9 +381,17 @@ impl SessionRuntime for LiveMuseRuntime {
     fn start(&self) -> BoxedFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             let muse_cfg = &self.config.backends.muse;
-            let guide = muse_cfg
-                .resolve_guide()
-                .map_err(BackendError::Runtime)?;
+            let guide = muse_cfg.resolve_guide().map_err(BackendError::Runtime)?;
+
+            let store = self.store.clone();
+            let identity = tokio::task::spawn_blocking(move || store.identity())
+                .await
+                .map_err(|e| BackendError::Runtime(format!("Muse identity task failed: {e}")))?
+                .map_err(|e| BackendError::Runtime(format!("Muse identity failed: {e}")))?;
+
+            let api = ApiClient::new()
+                .map_err(|e| BackendError::Runtime(format!("Muse API client init failed: {e}")))?;
+            let account = HttpAccount::new(api);
 
             let mut svc_cfg = ServiceConfig::new(self.store.clone());
             svc_cfg.sdk_token = muse_cfg.resolve_sdk_token(self.dotenv_path.as_deref());
@@ -391,8 +400,13 @@ impl SessionRuntime for LiveMuseRuntime {
             svc_cfg.model_name = muse_cfg.model_name.clone();
             svc_cfg.guide = Some(guide);
 
-            let service = MuseService::new(svc_cfg, Arc::new(NoCommands))
-                .map_err(|e| BackendError::Runtime(format!("Muse service config invalid: {e}")))?;
+            let service = MuseService::new(
+                svc_cfg,
+                identity,
+                account,
+                LinkServe::new(Arc::new(NoCommands)),
+            )
+            .map_err(|e| BackendError::Runtime(format!("Muse service config invalid: {e}")))?;
             let active_rx = service.active_session();
             let stop = service.stop_handle();
 
@@ -524,7 +538,7 @@ enum Feed {
 
 struct Follower {
     rx: mpsc::Receiver<Feed>,
-    task: AbortOnDrop,
+    task: AbortOnDrop<()>,
 }
 
 impl Follower {
@@ -621,9 +635,7 @@ fn enqueue_finished_replies(
     tts_tx: &mpsc::UnboundedSender<String>,
 ) {
     for reply in turn.replies() {
-        if reply.done
-            && !reply.text.trim().is_empty()
-            && enqueued.insert(reply.message_id.clone())
+        if reply.done && !reply.text.trim().is_empty() && enqueued.insert(reply.message_id.clone())
         {
             let _ = tts_tx.send(reply.message_id.clone());
         }
@@ -693,7 +705,7 @@ impl MuseBackend {
                 busy: false,
                 speech_seen: false,
                 vad,
-                replay_scope: ReplayScope::new(),
+                replay_scope: ReplayScope::default(),
                 turn_task: None,
                 listen_timer: None,
             })),
@@ -1059,19 +1071,19 @@ impl MuseBackend {
 
         // 6. If this message created a new side chat, subscribe now.
         if fresh {
-            stream =
-                match tokio::time::timeout_at(deadline, port.subscribe(session_id.as_deref())).await
-                {
-                    Ok(Ok(ev_stream)) => Following::open(ev_stream),
-                    Ok(Err(e)) => {
-                        return TurnOutcome::Failed {
-                            step: "subscribe_fresh",
-                            code: "muse_subscribe_failed",
-                            detail: problem_text(&e),
-                        };
-                    }
-                    Err(_) => return TurnOutcome::TimedOutNoAnswer,
-                };
+            stream = match tokio::time::timeout_at(deadline, port.subscribe(session_id.as_deref()))
+                .await
+            {
+                Ok(Ok(ev_stream)) => Following::open(ev_stream),
+                Ok(Err(e)) => {
+                    return TurnOutcome::Failed {
+                        step: "subscribe_fresh",
+                        code: "muse_subscribe_failed",
+                        detail: problem_text(&e),
+                    };
+                }
+                Err(_) => return TurnOutcome::TimedOutNoAnswer,
+            };
         }
 
         // 7. Spawn the per-message TTS worker so speech begins as soon as the
@@ -1324,9 +1336,7 @@ impl VoiceBackend for MuseBackend {
             }
 
             if let Some(tx) = events {
-                let _ = tx
-                    .send(BackendEvent::Earcon(EARCON_WAKE.to_string()))
-                    .await;
+                let _ = tx.send(BackendEvent::Earcon(EARCON_WAKE.to_string())).await;
                 let _ = tx
                     .send(BackendEvent::State {
                         state: SessionState::Listening,
@@ -1479,7 +1489,11 @@ mod tests {
     fn decodes_valid_mono_and_stereo_mp3_frames() {
         let (mono, rate) = decode_mp3_to_pcm_mono_s16le(synthetic_mp3(3, false)).unwrap();
         assert_eq!(rate, 44_100);
-        assert!(mono.len() >= 1152, "expected decoded samples, got {}", mono.len());
+        assert!(
+            mono.len() >= 1152,
+            "expected decoded samples, got {}",
+            mono.len()
+        );
 
         let (downmixed, stereo_rate) =
             decode_mp3_to_pcm_mono_s16le(synthetic_mp3(3, true)).unwrap();
@@ -1538,7 +1552,10 @@ mod tests {
                 .collect();
             // Trim edge transients.
             let inner = &s[32..s.len() - 32];
-            let mean_sq = inner.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+            let mean_sq = inner
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
                 / (inner.len() as f64);
             mean_sq.sqrt()
         };
@@ -1997,8 +2014,18 @@ mod tests {
                 Some("u1"),
                 json!({"content": "Answer one."}),
             ),
-            side_ev("task.status", None, Some("u1"), json!({"status": "completed"})),
-            side_ev("agent.status", None, Some("u1"), json!({"activity_code": "idle"})),
+            side_ev(
+                "task.status",
+                None,
+                Some("u1"),
+                json!({"status": "completed"}),
+            ),
+            side_ev(
+                "agent.status",
+                None,
+                Some("u1"),
+                json!({"activity_code": "idle"}),
+            ),
         ]));
         port.push_send(Ok(side_ack("u1")));
         port.push_tts_pcm("r1", vec![1000i16; 320], 16_000);
@@ -2018,8 +2045,18 @@ mod tests {
                 Some("u2"),
                 json!({"content": "Answer two."}),
             ),
-            side_ev("task.status", None, Some("u2"), json!({"status": "completed"})),
-            side_ev("agent.status", None, Some("u2"), json!({"activity_code": "idle"})),
+            side_ev(
+                "task.status",
+                None,
+                Some("u2"),
+                json!({"status": "completed"}),
+            ),
+            side_ev(
+                "agent.status",
+                None,
+                Some("u2"),
+                json!({"activity_code": "idle"}),
+            ),
         ]));
         port.push_send(Ok(side_ack("u2")));
         port.push_tts_pcm("r2", vec![2000i16; 320], 16_000);
@@ -2181,9 +2218,7 @@ mod tests {
         // Retired IDs include r1/u1 so a replay on the next turn is dropped.
         let retired = backend.state.lock().await.replay_scope.ids();
         assert!(
-            retired
-                .iter()
-                .any(|(_, id)| id == "r1" || id == "u1"),
+            retired.iter().any(|(_, id)| id == "r1" || id == "u1"),
             "cancelled turn must retire observed IDs, got {retired:?}"
         );
 
@@ -2223,8 +2258,18 @@ mod tests {
                 Some("u1"),
                 json!({"content": "Hello."}),
             ),
-            side_ev("task.status", None, Some("u1"), json!({"status": "completed"})),
-            side_ev("agent.status", None, Some("u1"), json!({"activity_code": "idle"})),
+            side_ev(
+                "task.status",
+                None,
+                Some("u1"),
+                json!({"status": "completed"}),
+            ),
+            side_ev(
+                "agent.status",
+                None,
+                Some("u1"),
+                json!({"activity_code": "idle"}),
+            ),
         ]));
         port.push_send(Ok(side_ack("u1")));
         port.push_tts_err(
@@ -2235,10 +2280,8 @@ mod tests {
             },
         );
 
-        let backend = MuseBackend::with_runtime(
-            test_config(),
-            Arc::new(FakeRuntime::connected(port)),
-        );
+        let backend =
+            MuseBackend::with_runtime(test_config(), Arc::new(FakeRuntime::connected(port)));
         let (tx, mut rx) = mpsc::channel(64);
         backend.start(tx).await.unwrap();
         backend.start_call().await.unwrap();
@@ -2323,7 +2366,10 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(next_ev(&mut rx).await, BackendEvent::DownlinkPcm(_)));
+        assert!(matches!(
+            next_ev(&mut rx).await,
+            BackendEvent::DownlinkPcm(_)
+        ));
         assert!(matches!(
             next_ev(&mut rx).await,
             BackendEvent::State {
@@ -2339,8 +2385,7 @@ mod tests {
     async fn mute_drops_uplink_and_realtime_mode_is_rejected_until_m8() {
         let mut rt_cfg = test_config();
         rt_cfg.backends.muse.mode = MuseMode::Realtime;
-        let rt_backend =
-            MuseBackend::with_runtime(rt_cfg, Arc::new(FakeRuntime::disconnected()));
+        let rt_backend = MuseBackend::with_runtime(rt_cfg, Arc::new(FakeRuntime::disconnected()));
         let (tx, _rx) = mpsc::channel(16);
         assert!(matches!(
             rt_backend.start(tx).await,
