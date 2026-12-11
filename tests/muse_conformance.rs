@@ -68,6 +68,8 @@ fn app_headers(extra: &[(&str, &str)]) -> Vec<Header> {
 struct FakeVm {
     child: Child,
     port: u16,
+    /// The fake account API's port (the `svc_*` scenarios only).
+    api_port: Option<u16>,
     out: Arc<Mutex<String>>,
     err: Arc<Mutex<String>>,
 }
@@ -121,8 +123,12 @@ async fn spawn_vm(scenario: &str) -> FakeVm {
     let err = Arc::new(Mutex::new(String::new()));
     drain(child.stderr.take().unwrap(), err.clone());
     let mut lines = BufReader::new(stdout).lines();
+    let mut api_port = None;
     let port = tokio::time::timeout(Duration::from_secs(180), async {
         while let Some(line) = lines.next_line().await.expect("read fake VM stdout") {
+            if let Some(p) = line.strip_prefix("FAKEVM_API_PORT=") {
+                api_port = Some(p.trim().parse::<u16>().expect("api port"));
+            }
             if let Some(p) = line.strip_prefix("FAKEVM_PORT=") {
                 return p.trim().parse::<u16>().expect("port");
             }
@@ -141,6 +147,7 @@ async fn spawn_vm(scenario: &str) -> FakeVm {
     FakeVm {
         child,
         port,
+        api_port,
         out,
         err,
     }
@@ -1043,5 +1050,178 @@ async fn link_tts_streams_with_and_without_fallback() {
     assert_eq!(s.next_chunk().await.unwrap().unwrap().len(), 3000);
     drop(s); // cancels the unfinished response
     assert_eq!(session.stop().await, link::Outcome::Stopped);
+    vm.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// The M3 gate: the whole service against a fake account API and fake VM
+// ---------------------------------------------------------------------------
+
+use dotdot_bridge::config::MuseChat;
+use dotdot_bridge::muse::api::ApiClient;
+use dotdot_bridge::muse::cli::{self as muse_cli, AskArgs};
+use dotdot_bridge::muse::service::{
+    HttpAccount, LinkServe, MuseService, Service, ServiceConfig, StopHandle,
+};
+use dotdot_bridge::muse::state::{Pairing, StateStore};
+use std::time::UNIX_EPOCH;
+
+const SVC_NOW: u64 = 1_796_947_200; // 2026-12-11T00:00:00Z
+const SVC_SDK_TOKEN: &str = "mgst_conformance_token";
+
+/// Answers `dot.ping` and records which device token was saved when it ran.
+struct SvcHandler {
+    store: StateStore,
+    access_tokens: Mutex<Vec<String>>,
+}
+
+impl CommandHandler for SvcHandler {
+    async fn run_command(&self, name: String, params: Value, _timeout_ms: Option<u64>) -> Value {
+        match name.as_str() {
+            "dot.ping" => {
+                let saved = self.store.load_pairing().unwrap().map(|p| p.access_token);
+                self.access_tokens
+                    .lock()
+                    .unwrap()
+                    .push(saved.unwrap_or_default());
+                json!({"ok": true, "payload": {"pong": params}})
+            }
+            _ => json!({"ok": false, "error": "unknown command"}),
+        }
+    }
+}
+
+struct Svc {
+    _dir: tempfile::TempDir,
+    store: StateStore,
+    handler: Arc<SvcHandler>,
+    service: Arc<MuseService<SvcHandler>>,
+}
+
+/// A service on a store holding a pairing saved `age_secs` ago, wired to the
+/// fake VM's account API and Noise port over plain http / ws.
+fn svc(vm: &FakeVm, age_secs: u64) -> Svc {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::new(dir.path().join("muse"));
+    let identity = store.identity_with(|| "02:00:00:ab:cd:ef".into()).unwrap();
+    let mut pairing = Pairing::new("access-1", "hatch_refresh:refresh-1", NODE_ID);
+    pairing.username = Some("user@example.com".into());
+    pairing.access_token_saved_at = Some(json!(SVC_NOW - age_secs));
+    store.save_pairing(&pairing).unwrap();
+
+    let handler = Arc::new(SvcHandler {
+        store: store.clone(),
+        access_tokens: Mutex::new(Vec::new()),
+    });
+    let mut config = ServiceConfig::new(store.clone()).insecure_api_root_for_tests(format!(
+        "http://127.0.0.1:{}",
+        vm.api_port.expect("a svc_* scenario")
+    ));
+    config.sdk_token = Some(SVC_SDK_TOKEN.into());
+    let account = HttpAccount::new(ApiClient::insecure_http_for_tests().unwrap());
+    let serve =
+        LinkServe::new(handler.clone()).insecure_ws_for_tests(format!("127.0.0.1:{}", vm.port));
+    let service = Service::new(config, identity, account, serve)
+        .unwrap()
+        .with_wall_clock(|| UNIX_EPOCH + Duration::from_secs(SVC_NOW));
+    Svc {
+        _dir: dir,
+        store,
+        handler,
+        service: Arc::new(service),
+    }
+}
+
+async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+async fn stop_and_join(
+    stop: StopHandle,
+    run: tokio::task::JoinHandle<Result<link::Outcome, dotdot_bridge::muse::service::ServiceError>>,
+) {
+    stop.stop();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the service did not stop")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, link::Outcome::Stopped);
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn service_rotates_tokens_reconnects_serves_invokes_and_unpairs() {
+    let vm = spawn_vm("svc_lifecycle").await;
+    let svc = svc(&vm, 4 * 3600);
+    let stop = svc.service.stop_handle();
+    let run = tokio::spawn({
+        let service = svc.service.clone();
+        async move { service.run().await }
+    });
+    // The VM pushes link.unpaired on the second connection: the owner goes.
+    wait_until("the pairing to be removed", || {
+        svc.store.load_pairing().unwrap().is_none()
+    })
+    .await;
+    stop_and_join(stop, run).await;
+    // Each invoke ran with the token the service had rotated to by then, and
+    // the rotated tokens were what the store held.
+    assert_eq!(
+        *svc.handler.access_tokens.lock().unwrap(),
+        ["access-2", "access-3"]
+    );
+    assert!(svc.store.load_dot_state().unwrap().is_none());
+    assert!(svc.store.dir().join("identity.json").exists());
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn service_goes_unpaired_when_the_refresh_token_is_revoked() {
+    let vm = spawn_vm("svc_revoked").await;
+    let svc = svc(&vm, 4 * 3600);
+    svc.store.dot_state().unwrap();
+    let stop = svc.service.stop_handle();
+    let run = tokio::spawn({
+        let service = svc.service.clone();
+        async move { service.run().await }
+    });
+    wait_until("the pairing to be removed", || {
+        svc.store.load_pairing().unwrap().is_none()
+    })
+    .await;
+    assert!(svc.store.load_dot_state().unwrap().is_none());
+    // The VM scenario checks that nothing else was contacted.
+    vm.finish().await;
+    stop_and_join(stop, run).await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn ask_follows_a_new_dedicated_chat_and_fetches_the_spoken_reply() {
+    let vm = spawn_vm("svc_ask").await;
+    let svc = svc(&vm, 3600); // fresh: no refresh
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("reply.mp3");
+    let args = AskArgs {
+        text: Some("What is 2+2?".into()),
+        wav: None,
+        out: Some(out.clone()),
+        wait: Duration::from_secs(30),
+    };
+    let report = muse_cli::ask(&svc.service, MuseChat::Dedicated, &args).await;
+    assert_eq!(report.code, 0, "{report:?}");
+    assert_eq!(report.stdout, "Four.\n");
+    assert!(report.stderr.contains("Wrote 50000 bytes"), "{report:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), pattern(50_000));
+    // The chat id was made once and kept.
+    assert!(svc.store.load_dot_state().unwrap().is_some());
     vm.finish().await;
 }

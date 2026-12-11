@@ -24,6 +24,11 @@ then, at the end, `FAKEVM_OK scenario=NAME` (exit 0) or a diagnostic on stderr
 (exit 1 for a failed assertion, 2 for a timeout). Every scenario is described
 by its function's docstring; the client side lives in
 tests/muse_conformance.rs.
+
+The `svc_*` scenarios serve the whole account as well: a plain-http fake of the
+account API (GET /fetch_vms, POST /device_token/refresh, with the SDK's own
+response shapes) plus a Noise VM that accepts several connections one after
+the other. They print `FAKEVM_API_PORT=<port>` before `FAKEVM_PORT=<port>`.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import re
 import subprocess
 import sys
 import traceback
+import types
 from pathlib import Path
 
 PINNED_COMMIT = "32258a9ad96e25523be1d6b36817df13ce5606a6"
@@ -864,7 +870,354 @@ SCENARIOS = {
 }
 # Scenarios decided entirely at the HTTP upgrade.
 UPGRADE_SCENARIOS = {"auth_401", "auth_403", "redirect_same_origin", "redirect_cross_origin"}
-ALL_SCENARIOS = sorted(set(SCENARIOS) | UPGRADE_SCENARIOS)
+
+
+
+# ---------------------------------------------------------------------------
+# Service scenarios: the whole account (plain-http API + a VM that accepts
+# several connections), driven by the Rust `Service` and `ask`.
+# ---------------------------------------------------------------------------
+
+SVC_VM_TOKEN = "svc-vm-token"
+SVC_VM_ID = "vm-1"
+SVC_SDK_TOKEN = "mgst_conformance_token"
+SVC_TARGET = "/v1/noise?vm_id=vm-1"
+SVC_MODEL_ID = "dotdot-echo-dot-2"
+SVC_MODEL_NAME = "Echo Dot (2nd gen) running dotdot"
+SVC_GUIDE_START = "# Echo Dot running dotdot"
+
+
+class FakeAccount:
+    """The account API as the SDK's muse_api.py sees it (response shapes from
+    fetch_vms_with_status and _post_refresh). Tokens rotate on every refresh:
+    access-N / refresh-N."""
+
+    def __init__(self, ws_port: dict) -> None:
+        self.ws_port = ws_port
+        self.generation = 1
+        self.access_ok = True
+        self.revoked = False
+        self.calls: list[tuple] = []
+
+    @property
+    def access(self) -> str:
+        return f"access-{self.generation}"
+
+    @property
+    def refresh(self) -> str:
+        return f"refresh-{self.generation}"
+
+    def expire_access(self) -> None:
+        """The current access token stops working; only a refresh helps."""
+        self.access_ok = False
+
+    def handle(self, method: str, path: str, headers: dict, body: bytes):
+        check(headers.get("user-agent", "").startswith("dotdot/"),
+              f"API User-Agent: {headers.get('user-agent')!r}")
+        auth = headers.get("authorization", "")
+        if method == "GET" and path == "/fetch_vms":
+            expect(headers.get("x-api-version"), "1.0.0", "X-API-Version")
+            self.calls.append(("fetch", auth))
+            if not self.access_ok or auth != f"Bearer {self.access}":
+                return 401, {"error_title": "unauthorized"}
+            return 200, {"vm_list": [
+                {"vm_ws_url": f"ws://127.0.0.1:{self.ws_port['port']}",
+                 "vm_auth_token": SVC_VM_TOKEN, "vm_name": "Test VM",
+                 "vm_id": SVC_VM_ID, "default": True},
+                {"vm_ws_url": "ws://unused.invalid", "vm_auth_token": "other-token",
+                 "vm_name": "Other", "vm_id": "vm-2", "default": False},
+            ]}
+        if method == "POST" and path == "/device_token/refresh":
+            expect(headers.get("content-type"), "application/json", "refresh content-type")
+            data = json.loads(body)
+            self.calls.append(("refresh", auth))
+            if self.revoked or auth != f"Bearer hatch_refresh:{self.refresh}":
+                return 401, {"error_title": "revoked"}
+            expect(data, {"device_id": NODE_ID, "sdk_token": SVC_SDK_TOKEN}, "refresh body")
+            self.generation += 1
+            self.access_ok = True
+            return 200, {"payload": {"access_token": self.access, "refresh_token": self.refresh}}
+        return 404, {"error_title": "not found"}
+
+
+async def serve_account(account: FakeAccount, fail):
+    async def handle(reader, writer):
+        status, data = 500, {"error_title": "fake account failure"}
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            lines = head.decode().split("\r\n")
+            method, path, _ = lines[0].split(" ", 2)
+            headers = {}
+            for line in lines[1:]:
+                if ": " in line:
+                    key, value = line.split(": ", 1)
+                    headers[key.lower()] = value
+            length = int(headers.get("content-length", "0"))
+            body = await reader.readexactly(length) if length else b""
+            status, data = account.handle(method, path, headers, body)
+        except ScenarioFailure as exc:
+            fail(f"account API: {exc}")
+        except Exception:  # noqa: BLE001
+            fail(f"account API error:\n{traceback.format_exc()}")
+        try:
+            payload = json.dumps(data).encode()
+            writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+                         .encode() + payload)
+            await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    return await asyncio.start_server(handle, "127.0.0.1", 0)
+
+
+async def svc_register(vm, sdk):
+    """Control stream, link.register as the Rust service describes the device
+    (node id from the pairing, the dotdot model, only device.guide as a
+    command), answered ok, then GET /api/gadget/me."""
+    vm.step = "control stream request"
+    await vm.accept_control_stream()
+    vm.step = "link.register"
+    register = await vm.next_message()
+    expect(register["method"], "link.register", "register method")
+    p = register["params"]
+    expect({k: p[k] for k in ("node_id", "display_name", "platform", "device_family",
+                              "model_id", "metadata", "is_wakeup_supported")},
+           {"node_id": NODE_ID, "display_name": "Echo Dot", "platform": "linux",
+            "device_family": "gadget", "model_id": SVC_MODEL_ID,
+            "metadata": {"model_name": SVC_MODEL_NAME}, "is_wakeup_supported": False},
+           "register params")
+    check(isinstance(p["version"], str) and p["version"], "register version")
+    expect(list(p["commands_v2"]), ["device.guide"], "registered commands")
+    await vm.send_message({"type": "res", "id": register["id"], "ok": True})
+    vm.step = "GET /api/gadget/me"
+    service, frame = await vm.next_request()
+    expect_request(service, frame, sdk, sdk.ServiceType.SERVICE_GADGET, "GET", "/api/gadget/me")
+    body = json.dumps({"ok": True, "result": {"api_version": 1, "device_node_id": NODE_ID,
+                                              "muse_name": "Muse of Tests"}}).encode()
+    await vm.response(frame.stream_id, body, status=200, end=True)
+
+
+async def svc_invokes(vm, sdk, ctx):
+    """device.guide (answered by the client) and dot.ping (the test handler)."""
+    await vm.send_message({"method": "link.invoke", "id": "inv-guide", "command": "device.guide"})
+    await vm.send_message({"method": "link.invoke", "id": "inv-ping", "command": "dot.ping",
+                           "params": {"n": ctx.index + 1}, "timeout_ms": 5000})
+    results = {}
+    while len(results) < 2:
+        message = await vm.next_message()
+        results[message["id"]] = message
+    guide = results["inv-guide"]
+    check(guide.get("ok") is True and guide["payload"]["format"] == "markdown"
+          and guide["payload"]["guide"].startswith(SVC_GUIDE_START), f"guide result {guide!r}")
+    expect(results["inv-ping"], {"method": "link.result", "id": "inv-ping", "ok": True,
+                                 "payload": {"pong": {"n": ctx.index + 1}}}, "ping result")
+
+
+async def sc_svc_lifecycle(vm, sdk, ctx):
+    """Token rotation, reconnect after close, a 401 that forces a refresh,
+    invokes, and unpaired. The pairing's token is 4 h old, so the service
+    rotates it before the first fetch. Connection 0 serves invokes, the access
+    token is then revoked and the VM closes the WebSocket; the service
+    reconnects (after its 2 s backoff), meets a 401 on fetch_vms, rotates
+    again and connects; connection 1 serves an invoke and pushes
+    link.unpaired. The account must have seen exactly that sequence."""
+    await svc_register(vm, sdk)
+    await svc_invokes(vm, sdk, ctx)
+    if ctx.index == 0:
+        ctx.account.expire_access()
+        await vm.ws.close()
+        await drain_until_closed(vm)
+    elif ctx.index == 1:
+        await vm.send_message({"event": "link.unpaired"})
+        await expect_control_reset(vm, sdk)
+        expect(ctx.account.calls, [
+            ("refresh", "Bearer hatch_refresh:refresh-1"),
+            ("fetch", "Bearer access-2"),
+            ("fetch", "Bearer access-2"),
+            ("refresh", "Bearer hatch_refresh:refresh-2"),
+            ("fetch", "Bearer access-3"),
+        ], "account calls")
+        ctx.finish()
+    else:
+        raise ScenarioFailure("unexpected third connection")
+
+
+async def watch_svc_revoked(ctx):
+    """The refresh token is revoked (401): the service forgets the pairing and
+    contacts nothing else, the VM least of all."""
+    ctx.account.revoked = True
+    while not ctx.account.calls:
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.6)
+    expect(ctx.account.calls, [("refresh", "Bearer hatch_refresh:refresh-1")], "account calls")
+    expect(ctx.connections, 0, "VM connections after a revoked refresh")
+    ctx.finish()
+
+
+async def sc_svc_revoked(vm, sdk, ctx):
+    raise ScenarioFailure("a revoked pairing must not connect")
+
+
+def answer_events(chat_id: str) -> list:
+    def ev(name, message_id=None, parent=None, **extra):
+        payload = {"session_id": chat_id, **extra}
+        if message_id:
+            payload["message_id"] = message_id
+        if parent:
+            payload["parent_message_id"] = parent
+        return {"type": "event", "event": name, "payload": payload}
+
+    return [
+        ev("message.user", "u1", role="user", text="What is 2+2?"),
+        ev("delta.message_start", "r1"),
+        ev("delta.text_append", "r1", "r1", text="Four"),
+        ev("delta.message_done", "r1", display_text="Four."),
+        ev("task.status", status="completed"),
+        ev("agent.status", activity_code="idle"),
+    ]
+
+
+async def sc_svc_ask(vm, sdk, ctx):
+    """`dotdot muse ask "What is 2+2?" --out reply.mp3` end to end: the
+    dedicated chat is unknown (404 on the subscription), so the message
+    (voice modality) creates it; the chat is then followed, the answer read
+    and its speech fetched from the tts-stream path."""
+    D = sdk.ServiceType.SERVICE_DAEMON
+    await svc_register(vm, sdk)
+
+    vm.step = "first subscription"
+    service, frame = await vm.next_request()
+    expect_request(service, frame, sdk, D, "POST", "/chat/subscribe")
+    chat_id = json.loads(frame.value.body)["session_id"]
+    check(UUID_RE.fullmatch(chat_id) is not None, "the dedicated chat id is a UUID")
+    await vm.response(frame.stream_id, b'{"error":"not found"}', status=404, end=True)
+
+    vm.step = "chat post"
+    head, body = await read_chat_post(vm, sdk)
+    expect(body, {"message": "What is 2+2?", "output_modality": "voice",
+                  "device_id": NODE_ID, "session_id": chat_id}, "chat body")
+    await vm.response(head.stream_id, json.dumps(
+        {"ok": True, "message_id": "u1", "session_id": chat_id}).encode(), end=True)
+
+    vm.step = "second subscription"
+    service, frame = await vm.next_request()
+    expect_request(service, frame, sdk, D, "POST", "/chat/subscribe")
+    expect(json.loads(frame.value.body), {"session_id": chat_id}, "second subscribe body")
+    sid = frame.stream_id
+    events = answer_events(chat_id)
+    lines = b"".join(json.dumps(e).encode() + b"\n" for e in events)
+    await vm.response(sid, lines[:40], end=False,
+                      headers=[("content-type", "application/x-ndjson")])
+    await vm.chunk(sid, lines[40:])  # the stream stays open
+
+    vm.step = "subscription cancel and tts"
+    audio = pattern(50_000)
+    seen_reset = False
+    seen_tts = False
+    while not (seen_reset and seen_tts):
+        service, frame = await vm.next_request()
+        if frame.kind == "reset":
+            expect_reset(service, frame, sdk, D, sid, "request ended")
+            seen_reset = True
+        else:
+            expect_request(service, frame, sdk, D, "GET",
+                           "/api/voice/tts-stream?message_id=r1")
+            check_app_headers(frame, accept="audio/mpeg")
+            await vm.response(frame.stream_id, audio[:20_000], end=False,
+                              headers=[("content-type", "audio/mpeg")])
+            await vm.chunk(frame.stream_id, audio[20_000:], end=True)
+            seen_tts = True
+    await expect_control_reset(vm, sdk)
+    ctx.finish()
+
+
+SERVICE_SCENARIOS = {
+    "svc_lifecycle": (sc_svc_lifecycle, None),
+    "svc_revoked": (sc_svc_revoked, watch_svc_revoked),
+    "svc_ask": (sc_svc_ask, None),
+}
+
+
+async def run_service(args, sdk) -> int:
+    from http import HTTPStatus
+
+    from websockets.asyncio.server import serve
+
+    scenario = args.scenario
+    script, watcher = SERVICE_SCENARIOS[scenario]
+    done = asyncio.Event()
+    state = {"error": None}
+    ws_port: dict = {}
+    account = FakeAccount(ws_port)
+
+    def fail(message: str) -> None:
+        if state["error"] is None:
+            state["error"] = message
+        done.set()
+
+    ctx = types.SimpleNamespace(account=account, index=-1, connections=0, finish=done.set)
+
+    def process_request(connection, request):
+        try:
+            expect(request.headers.get("Authorization"), f"Bearer {SVC_VM_TOKEN}",
+                   "Authorization header")
+            expect(request.path, SVC_TARGET, "request target")
+            check("Sec-WebSocket-Extensions" not in request.headers,
+                  "the client offered a WebSocket extension")
+            check(bool(request.headers.get("User-Agent")), "missing User-Agent")
+        except ScenarioFailure as exc:
+            fail(str(exc))
+            return connection.respond(HTTPStatus.BAD_REQUEST, f"{exc}\n")
+        return None
+
+    async def handler(ws):
+        ctx.connections += 1
+        index = ctx.connections - 1
+        view = types.SimpleNamespace(**{**ctx.__dict__, "index": index})
+        vm = FakeVm(ws, sdk)
+        try:
+            await vm.handshake()
+            await script(vm, sdk, view)
+        except ScenarioFailure as exc:
+            fail(f"{exc} (connection {index}, step: {vm.step})")
+        except Closed as exc:
+            fail(f"the client closed the connection early ({exc}) "
+                 f"(connection {index}, step: {vm.step})")
+        except Exception:  # noqa: BLE001
+            fail(f"unexpected error (connection {index}, step: {vm.step}):\n"
+                 f"{traceback.format_exc()}")
+
+    api = await serve_account(account, fail)
+    api_port = api.sockets[0].getsockname()[1]
+    async with serve(handler, "127.0.0.1", 0, compression="deflate", max_size=None,
+                     process_request=process_request) as server:
+        ws_port["port"] = server.sockets[0].getsockname()[1]
+        print(f"FAKEVM_API_PORT={api_port}", flush=True)
+        print(f"FAKEVM_PORT={ws_port['port']}", flush=True)
+        watching = asyncio.ensure_future(watcher(ctx)) if watcher else None
+        try:
+            await asyncio.wait_for(done.wait(), args.timeout)
+        except asyncio.TimeoutError:
+            print(f"FAKEVM_TIMEOUT scenario={scenario}: no completion within "
+                  f"{args.timeout}s", file=sys.stderr, flush=True)
+            return 2
+        finally:
+            if watching is not None:
+                watching.cancel()
+        await asyncio.sleep(0.05)
+    api.close()
+    if watching is not None and watching.done() and not watching.cancelled():
+        exc = watching.exception()
+        if exc is not None and state["error"] is None:
+            state["error"] = f"watcher: {exc!r}"
+    if state["error"] is not None:
+        print(f"FAKEVM_FAIL scenario={scenario}: {state['error']}", file=sys.stderr, flush=True)
+        return 1
+    print(f"FAKEVM_OK scenario={scenario}", flush=True)
+    return 0
 
 
 async def run(args) -> int:
@@ -899,6 +1252,8 @@ async def run(args) -> int:
         encode_message=encode_message,
         device_guide_spec=device_guide.SPEC,
     )
+    if args.scenario in SERVICE_SCENARIOS:
+        return await run_service(args, sdk)
     scenario = args.scenario
     done = asyncio.Event()
     state = {"error": None, "attempts": 0, "step": "waiting for a client"}
@@ -987,6 +1342,9 @@ async def run(args) -> int:
         return 1
     print(f"FAKEVM_OK scenario={scenario}", flush=True)
     return 0
+
+
+ALL_SCENARIOS = sorted(set(SCENARIOS) | UPGRADE_SCENARIOS | set(SERVICE_SCENARIOS))
 
 
 def main() -> int:
