@@ -4,6 +4,7 @@
 //! in [`MUSE_SDK_COMMIT`]; golden vectors under `tests/vectors/muse/` are
 //! generated from that commit and checked byte-for-byte by the unit tests.
 
+pub mod connection;
 pub mod envelope;
 pub mod framing;
 pub mod noise;
