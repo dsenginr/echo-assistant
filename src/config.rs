@@ -294,6 +294,13 @@ pub struct MuseConfig {
     pub follow_up_sec: f64,
     pub still_working_after_sec: f64,
     pub max_turn_sec: f64,
+    /// Half-duplex mic gating during realtime voice calls (`true` by default;
+    /// set `false` for full-duplex barge-in if echo cancellation is good enough).
+    pub realtime_half_duplex: bool,
+    /// Idle timeout (seconds) during realtime voice calls when no turn is active.
+    pub realtime_idle_timeout_sec: f64,
+    /// Maximum overall duration (seconds) of one realtime voice call.
+    pub realtime_overall_timeout_sec: f64,
     /// Allowlisted `link.invoke` commands (M6).
     pub commands: Vec<String>,
 }
@@ -317,6 +324,9 @@ impl Default for MuseConfig {
             follow_up_sec: 5.0,
             still_working_after_sec: 20.0,
             max_turn_sec: 90.0,
+            realtime_half_duplex: true,
+            realtime_idle_timeout_sec: 45.0,
+            realtime_overall_timeout_sec: 300.0,
             commands: crate::muse::commands::default_allowlist(),
         }
     }
@@ -357,6 +367,14 @@ impl MuseConfig {
         }
         if !self.max_turn_sec.is_finite() || self.max_turn_sec <= 0.0 {
             return Err(bad("max_turn_sec must be > 0"));
+        }
+        if !self.realtime_idle_timeout_sec.is_finite() || self.realtime_idle_timeout_sec <= 0.0 {
+            return Err(bad("realtime_idle_timeout_sec must be > 0"));
+        }
+        if !self.realtime_overall_timeout_sec.is_finite()
+            || self.realtime_overall_timeout_sec <= 0.0
+        {
+            return Err(bad("realtime_overall_timeout_sec must be > 0"));
         }
         for cmd in &self.commands {
             if !crate::muse::commands::is_known_command(cmd) {

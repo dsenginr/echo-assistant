@@ -220,6 +220,15 @@ Setting `backend = "muse"` under `[bridge]` runs `MuseBackend` (`VoiceBackend`),
 4. **Follow-up window:** after all queued replies finish playing, returns to `Listening` for `follow_up_sec` (default 5 s). Speaking again starts another turn in the same chat; silence ends the session (`Idle`).
 5. **Cancel & errors:** pressing the button during `Thinking` or `Speaking` (`stop_call`) aborts the turn and TTS tasks (dropping the `TtsStream` resets the HTTP-over-Noise stream), retires observed IDs into `ReplayScope` so late events are dropped, and returns to `Idle`. Errors emit `BackendEvent::Error`, the `"error"` earcon, and `SessionState::Error`, and log the failing step without logging tokens, audio, transcripts, or reply text.
 
+### Realtime voice calls (`mode = "realtime"`, `src/muse/voice_call.rs`)
+
+Setting `mode = "realtime"` under `[backends.muse]` runs a full-duplex-capable realtime voice call over `POST /voice/realtime?call_id=...` (NDJSON over Noise) and closes it cleanly via `POST /voice/end-call`:
+
+- Sends `hatch.voice.call.start` (`screen: false`, `call_media_type: "audio"`, optional `thread_id`) and `hatch.voice.capability.offer` (`end_call_stop: 1`), then waits for `hatch.voice.session` readiness.
+- Upsamples mic uplink 16 kHz -> 24 kHz in 960-sample (40 ms) `input_audio_buffer.append` frames and downsamples Muse's 24 kHz audio deltas (`continuous_audio_video.delta` / `response.output_audio.delta`) back to 16 kHz mono via the Blackman-windowed sinc resampler.
+- Ports the SDK's `ReplyGate` (`voice_gate.py`) for interruption/barge-in fencing, half-duplex mic gating (`realtime_half_duplex = true` by default; `false` enables barge-in), `realtime_idle_timeout_sec` (45 s), and `realtime_overall_timeout_sec` (300 s).
+- Checked against Meta's verbatim synthetic vector `tests/vectors/muse/realtime_voice.json` (verified in CI against the pinned SDK checkout).
+
 ## Allowlisted Dot commands (`src/muse/commands.rs`)
 
 Muse's reach on the Dot is restricted to an explicit allowlist (`[backends.muse] commands`, defaulting to all 9 built-in `dot.*` commands; setting `commands = []` disables all commands except `device.guide`). Unknown commands are rejected at config load time and refused at runtime (`command not allowed`). There is no shell access, no arbitrary file access, and no command can open the microphone or override mute.

@@ -95,6 +95,9 @@ no_speech_timeout_sec = 6.0
 follow_up_sec = 5.0
 still_working_after_sec = 20.0
 max_turn_sec = 90.0
+realtime_half_duplex = true          # half-duplex by default in mode = "realtime"; false enables barge-in
+realtime_idle_timeout_sec = 45.0
+realtime_overall_timeout_sec = 300.0
 commands = [
   "dot.stop",
   "dot.get_volume",
