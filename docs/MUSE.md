@@ -52,6 +52,7 @@ The golden vectors in `tests/vectors/muse/` are produced by the scripts in `tool
 uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_codec_vectors.py     --sdk $SDK --out tests/vectors/muse/codec_v1.json
 uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_noise_vectors.py     --sdk $SDK --out tests/vectors/muse/noise_v1.json
 uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_transport_vectors.py --sdk $SDK --out tests/vectors/muse/transport_v1.json
+uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_api_vectors.py       --sdk $SDK --out tests/vectors/muse/api_v1.json
 ```
 
 Output is deterministic: CI (`muse-conformance`) regenerates every `gen_*.py` into a temp directory and fails if it differs from the committed files. Rust unit tests check byte equality against them.
