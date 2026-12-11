@@ -168,6 +168,7 @@ pub fn encode_noise_frames_with_id(
         .collect())
 }
 
+#[derive(Debug)]
 struct Assembly {
     chunks: HashMap<u32, Vec<u8>>,
     total: u32,
@@ -181,7 +182,7 @@ struct Assembly {
 /// returns [`FramingError::Poisoned`], and the connection should be dropped.
 /// Assemblies expire [`ASSEMBLY_TTL`] after their first chunk (not their last
 /// update), checked whenever a frame arrives.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct NoiseFrameDecoder {
     pending: HashMap<i64, Assembly>,
     poisoned: bool,
