@@ -44,8 +44,10 @@
 //!
 //! * `zbus` on tokio instead of dbus-python on a GLib loop; the object tree is
 //!   served by zbus's `ObjectManager`, with the same properties.
-//! * The MTU is 23 until a write reports one (the SDK assumes 163). BlueZ
-//!   reports `mtu` in the options of `WriteValue` and `ReadValue`.
+//! * The MTU is assumed to be 163 (full 160-byte packets) until a write
+//!   reports one, as in the SDK; phones running the Muse app negotiate at
+//!   least that. BlueZ reports `mtu` in the options of `WriteValue` and
+//!   `ReadValue`.
 //! * `send_packets` never blocks: it queues to a task that does the pacing.
 //! * The paired flag can change while running ([`GattServer::set_paired`]);
 //!   the SDK always advertises 0.
@@ -84,8 +86,9 @@ pub const APP_PATH: &str = "/org/musegadget/app0";
 pub const ADV_PATH: &str = "/org/musegadget/advertisement0";
 /// Pause between notifications (SDK `CHUNK_STAGGER_S`).
 pub const CHUNK_STAGGER: Duration = Duration::from_millis(50);
-/// The ATT MTU before a phone reports one.
-pub const DEFAULT_MTU: u16 = 23;
+/// The ATT MTU assumed before a phone reports one: large enough for full
+/// 160-byte packets (SDK `_ASSUMED_MTU = MAX_PACKET_BYTES + 3`).
+pub const DEFAULT_MTU: u16 = 160 + 3;
 
 const BLUEZ: &str = "org.bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
