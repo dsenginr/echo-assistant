@@ -28,7 +28,8 @@ Planned `src/muse/` layout (see `museplan.md`, Appendix B):
 | `noise/framing.py` | `src/muse/framing.rs` | M2 |
 | `noise/envelope.py` | `src/muse/envelope.rs` | M2 |
 | `noise/noise_xx.py` | `src/muse/noise.rs` | M2 |
-| `noise/transport.py`, `streaming.py` | `src/muse/transport.rs` | M2 |
+| `noise/transport.py`, `streaming.py`, control/NDJSON framing of `link_client.py` | `src/muse/transport.rs` | M2 |
+| `link_client.py` (connection, requests, streams) | `src/muse/connection.rs` | M2 |
 | `link_client.py` | `src/muse/link.rs` | M3 |
 | `muse_api.py`, `server_hosts.py`, `tls.py` | `src/muse/api.rs` | M3 |
 | `service.py` | `src/muse/service.rs` | M3 |
@@ -45,7 +46,40 @@ Planned `src/muse/` layout (see `museplan.md`, Appendix B):
 
 ## Regenerating vectors
 
-The golden vectors in `tests/vectors/muse/` are produced by the scripts in `tools/muse-vectors/`, run against a checkout of the SDK at the pinned commit above. Rust unit tests check byte equality against them. Exact commands: TODO (filled in by M2).
+The golden vectors in `tests/vectors/muse/` are produced by the scripts in `tools/muse-vectors/`, run against a checkout of the SDK at the pinned commit above (each script refuses any other commit). They need `websockets>=15` and `cryptography`; `uv` supplies both. From the repository root, with `SDK=/path/to/muse-gadget-sdk`:
+
+```
+uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_codec_vectors.py     --sdk $SDK --out tests/vectors/muse/codec_v1.json
+uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_noise_vectors.py     --sdk $SDK --out tests/vectors/muse/noise_v1.json
+uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_transport_vectors.py --sdk $SDK --out tests/vectors/muse/transport_v1.json
+```
+
+Output is deterministic: CI (`muse-conformance`) regenerates every `gen_*.py` into a temp directory and fails if it differs from the committed files. Rust unit tests check byte equality against them.
+
+## Conformance tests
+
+`tests/muse_conformance.rs` drives the Rust `connection` module against `tools/muse-fakevm/fakevm.py`, a standalone fake Muse VM built from the SDK's own test double (real Noise responder, framing and envelope code) behind a real `websockets` server on `127.0.0.1`. Each test starts the VM for one scenario, runs the Rust client through it over `ws://` (plain `ws://` exists only via `Endpoint::insecure_ws`; production uses `wss://`), and requires both sides to succeed. The VM prints `FAKEVM_PORT=<port>`, asserts what it receives, and exits non-zero with a message on any failure.
+
+The tests are `#[ignore]`d because they need the SDK checkout and Python. Run them with:
+
+```
+MUSE_SDK_PATH=/path/to/muse-gadget-sdk cargo test --test muse_conformance -- --ignored
+```
+
+Python is `uv run --no-project --with websockets --with cryptography python`; set `MUSE_FAKEVM_PYTHON` to use an interpreter that already has those packages.
+
+| Scenario | Covers |
+|---|---|
+| `handshake` | Upgrade: `Authorization: Bearer`, exact path and query (`vm_id` percent-encoded, `app_id`), no WebSocket extension; Noise XX handshake; clean close |
+| `keepalive` | Server pings every 0.2 s for 1.5 s; the client keeps answering |
+| `control_register` | Control stream `POST /api/gadget/control` on service 6, `link.register` answered `ok`, `GET /api/gadget/me`, a keepalive, a `link.invoke` answered by `link.result`, a second invoke split across body chunks, reset on close |
+| `unpaired` | `link.unpaired` pushed; client stops and resets the control stream |
+| `chat` | Buffered `POST /chat/stream` on the daemon (headers, JSON body, response in two frames), and a 100 KB body uploaded in 16 KiB parts |
+| `subscribe` | Streaming `POST /chat/subscribe`: NDJSON events fragmented across chunks, CRLF, malformed and non-event lines, an unterminated last event; a 404 for an unknown chat |
+| `resets` | Server-initiated reset of a stream; client drop of an unfinished stream; explicit client reset; client timeout reset; server reset of a buffered request (no reply reset) |
+| `tts_fallback` | `GET /api/voice/tts-stream` answered 404, then the fallback `/voice/tts-stream` streamed in several chunks |
+| `auth_401`, `auth_403` | Upgrade refused: distinct auth-rejected and forbidden outcomes |
+| `redirect_same_origin`, `redirect_cross_origin` | A same-origin 302 is followed; a cross-origin one is refused and the bearer never leaves |
 
 ## Setup
 

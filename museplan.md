@@ -407,6 +407,7 @@ wake_word_phrase = "hey muse"       # sherpa only
 | `noise/envelope.py` | 480 | `src/muse/envelope.rs` | M2 |
 | `noise/noise_xx.py` | 599 | `src/muse/noise.rs` (`snow`) | M2 |
 | `noise/transport.py`, `streaming.py` | 506 | `src/muse/transport.rs` | M2 |
+| `link_client.py` (connection, requests, streams; no link semantics) | — | `src/muse/connection.rs` | M2 |
 | `link_client.py` | 1,156 | `src/muse/link.rs` | M3 |
 | `muse_api.py`, `server_hosts.py`, `tls.py` | 550 | `src/muse/api.rs` | M3 |
 | `service.py` (minus its local socket) | ~400 of 790 | `src/muse/service.rs` | M3 |
