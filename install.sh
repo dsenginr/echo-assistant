@@ -1,17 +1,17 @@
 #!/bin/sh
-# POSIX installer for dotdot (https://github.com/buddyh/dotdot)
+# POSIX installer for dotdot (https://github.com/dsenginr/echo-assistant)
 #
 # Usage:
-#   curl -fsSL https://github.com/buddyh/dotdot/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/dsenginr/echo-assistant/releases/latest/download/install.sh | sh
 #
 # Environment overrides:
 #   DOTDOT_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
 #   DOTDOT_VERSION      Release tag to install, e.g. v0.1.0 (default: latest)
-#   DOTDOT_REPO         GitHub repository (default: buddyh/dotdot)
+#   DOTDOT_REPO         GitHub repository (default: dsenginr/echo-assistant)
 
 set -eu
 
-REPO="${DOTDOT_REPO:-buddyh/dotdot}"
+REPO="${DOTDOT_REPO:-dsenginr/echo-assistant}"
 INSTALL_DIR="${DOTDOT_INSTALL_DIR:-${HOME}/.local/bin}"
 VERSION="${DOTDOT_VERSION:-latest}"
 
