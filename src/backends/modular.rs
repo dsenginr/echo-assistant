@@ -166,6 +166,60 @@ impl UtteranceVad {
     }
 }
 
+/// Chunks PCM into fixed-size frames and sends them as `DownlinkPcm` events with
+/// real-time pacing (after a small prebuffer, one frame per `frame_interval`).
+/// Shared by the modular TTS stream and the loopback backend.
+pub struct PacedDownlink {
+    frame_bytes: usize,
+    frame_interval: Duration,
+    prebuffer_frames: usize,
+    pending: Vec<u8>,
+    sent_frames: usize,
+}
+
+impl PacedDownlink {
+    pub fn new(frame_bytes: usize, frame_interval: Duration) -> Self {
+        Self {
+            frame_bytes: frame_bytes.max(2),
+            frame_interval,
+            prebuffer_frames: TTS_PREBUFFER_FRAMES,
+            pending: Vec::new(),
+            sent_frames: 0,
+        }
+    }
+
+    /// Append PCM (already at the output rate) and send every complete frame.
+    /// Returns `false` if the events receiver is gone.
+    pub async fn push(&mut self, events: Option<&mpsc::Sender<BackendEvent>>, pcm: &[u8]) -> bool {
+        self.pending.extend_from_slice(pcm);
+        while self.pending.len() >= self.frame_bytes {
+            let frame: Vec<u8> = self.pending.drain(..self.frame_bytes).collect();
+            if let Some(tx) = events
+                && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
+            {
+                return false;
+            }
+            self.sent_frames += 1;
+            if self.sent_frames > self.prebuffer_frames {
+                tokio::time::sleep(self.frame_interval).await;
+            }
+        }
+        true
+    }
+
+    /// Send any remaining samples zero-padded to a full frame.
+    pub async fn flush(&mut self, events: Option<&mpsc::Sender<BackendEvent>>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut frame = std::mem::take(&mut self.pending);
+        frame.resize(self.frame_bytes, 0);
+        if let Some(tx) = events {
+            let _ = tx.send(BackendEvent::DownlinkPcm(frame)).await;
+        }
+    }
+}
+
 /// Linear resampler for mono s16le PCM (e.g. OpenAI TTS 24 kHz -> 16 kHz).
 fn resample_mono_s16le(input_bytes: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
     if src_rate == dst_rate || input_bytes.len() < 4 || src_rate == 0 || dst_rate == 0 {
@@ -348,6 +402,16 @@ impl ModularPipelineBackend {
     ) -> Result<(), String> {
         let mp = &config.backends.modular_pipeline;
 
+        // Utterance captured: tell the satellite we are working on it.
+        if let Some(tx) = events {
+            let _ = tx
+                .send(BackendEvent::State {
+                    state: SessionState::Thinking,
+                    reason: None,
+                })
+                .await;
+        }
+
         // 1. Speech-to-Text (/audio/transcriptions)
         let wav = wrap_pcm_as_wav(
             utterance_pcm,
@@ -506,8 +570,7 @@ impl ModularPipelineBackend {
         let frame_interval = Duration::from_millis(u64::from(config.pipewire.frame_ms));
 
         let mut pending_in = Vec::<u8>::new();
-        let mut pending_out = Vec::<u8>::new();
-        let mut sent_frames: usize = 0;
+        let mut paced = PacedDownlink::new(frame_bytes, frame_interval);
 
         while let Some(chunk) = tts_resp
             .chunk()
@@ -523,19 +586,8 @@ impl ModularPipelineBackend {
             }
             let slice: Vec<u8> = pending_in.drain(..usable).collect();
             let converted = resample_mono_s16le(&slice, src_rate, dst_rate);
-            pending_out.extend_from_slice(&converted);
-
-            while pending_out.len() >= frame_bytes {
-                let frame: Vec<u8> = pending_out.drain(..frame_bytes).collect();
-                if let Some(tx) = events
-                    && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
-                {
-                    return Ok(());
-                }
-                sent_frames += 1;
-                if sent_frames > TTS_PREBUFFER_FRAMES {
-                    tokio::time::sleep(frame_interval).await;
-                }
+            if !paced.push(events, &converted).await {
+                return Ok(());
             }
         }
 
@@ -543,28 +595,11 @@ impl ModularPipelineBackend {
         if pending_in.len() >= 2 {
             let even = (pending_in.len() / 2) * 2;
             let converted = resample_mono_s16le(&pending_in[..even], src_rate, dst_rate);
-            pending_out.extend_from_slice(&converted);
-        }
-        if !pending_out.is_empty() {
-            while pending_out.len() >= frame_bytes {
-                let frame: Vec<u8> = pending_out.drain(..frame_bytes).collect();
-                if let Some(tx) = events
-                    && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
-                {
-                    return Ok(());
-                }
-                sent_frames += 1;
-                if sent_frames > TTS_PREBUFFER_FRAMES {
-                    tokio::time::sleep(frame_interval).await;
-                }
-            }
-            if !pending_out.is_empty() {
-                pending_out.resize(frame_bytes, 0);
-                if let Some(tx) = events {
-                    let _ = tx.send(BackendEvent::DownlinkPcm(pending_out)).await;
-                }
+            if !paced.push(events, &converted).await {
+                return Ok(());
             }
         }
+        paced.flush(events).await;
 
         Ok(())
     }

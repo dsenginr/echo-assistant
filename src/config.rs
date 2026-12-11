@@ -31,6 +31,7 @@ pub enum BackendKind {
     #[default]
     ChatgptDotCall,
     ModularPipeline,
+    Loopback,
 }
 
 impl BackendKind {
@@ -38,6 +39,7 @@ impl BackendKind {
         match self {
             Self::ChatgptDotCall => "chatgpt-dot-call",
             Self::ModularPipeline => "modular-pipeline",
+            Self::Loopback => "loopback",
         }
     }
 }
@@ -203,11 +205,32 @@ impl Default for ModularPipelineConfig {
     }
 }
 
+/// Debug backend: plays each captured utterance back to the speaker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoopbackConfig {
+    pub vad_rms_threshold: f64,
+    pub vad_silence_ms: u64,
+    pub max_utterance_sec: f64,
+}
+
+impl Default for LoopbackConfig {
+    fn default() -> Self {
+        let mp = ModularPipelineConfig::default();
+        Self {
+            vad_rms_threshold: mp.vad_rms_threshold,
+            vad_silence_ms: mp.vad_silence_ms,
+            max_utterance_sec: mp.max_utterance_sec,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BackendsConfig {
     pub chatgpt_dot_call: ChatGptDotCallConfig,
     pub modular_pipeline: ModularPipelineConfig,
+    pub loopback: LoopbackConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,9 +283,30 @@ impl Default for SatelliteConfig {
     }
 }
 
+/// How `dotdot deploy` provisions the Dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeployMode {
+    /// Satellite only; the bridge runs on another host (`dotdot-satellite` service).
+    #[default]
+    Satellite,
+    /// Everything on the Dot via `dotdot run` (`dotdot` service).
+    Standalone,
+}
+
+impl DeployMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Satellite => "satellite",
+            Self::Standalone => "standalone",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeployConfig {
+    pub mode: DeployMode,
     pub ssh_host: String,
     pub remote_dir: String,
     pub satellite_binary_path: String,
@@ -272,6 +316,7 @@ pub struct DeployConfig {
 impl Default for DeployConfig {
     fn default() -> Self {
         Self {
+            mode: DeployMode::Satellite,
             ssh_host: "biscuit".to_string(),
             remote_dir: "/var/lib/dotdot".to_string(),
             satellite_binary_path: String::new(),
@@ -502,6 +547,24 @@ mod tests {
         assert_eq!(cfg.bridge.port, 8765);
         assert_eq!(cfg.pipewire.frame_bytes(), 640);
         assert_eq!(cfg.satellite.wake_word_phrase, "hey dot");
+    }
+
+    #[test]
+    fn parses_loopback_backend_and_deploy_mode() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(
+            &p,
+            "[bridge]\nbackend = \"loopback\"\n[backends.loopback]\nvad_silence_ms = 500\n[deploy]\nmode = \"standalone\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&p).unwrap();
+        assert_eq!(cfg.bridge.backend, BackendKind::Loopback);
+        assert_eq!(cfg.bridge.backend.as_str(), "loopback");
+        assert_eq!(cfg.backends.loopback.vad_silence_ms, 500);
+        assert_eq!(cfg.backends.loopback.vad_rms_threshold, 450.0);
+        assert_eq!(cfg.deploy.mode, DeployMode::Standalone);
+        assert_eq!(AppConfig::default().deploy.mode, DeployMode::Satellite);
     }
 
     #[test]

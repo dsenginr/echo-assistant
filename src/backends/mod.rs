@@ -1,4 +1,5 @@
 pub mod chatgpt_dot;
+pub mod loopback;
 pub mod modular;
 
 use std::future::Future;
@@ -51,6 +52,7 @@ pub trait VoiceBackend: Send + Sync {
 pub fn create_backend(config: AppConfig, dotenv_path: Option<PathBuf>) -> Arc<dyn VoiceBackend> {
     match config.bridge.backend {
         BackendKind::ChatgptDotCall => Arc::new(chatgpt_dot::ChatGptDotBackend::new(config)),
+        BackendKind::Loopback => Arc::new(loopback::LoopbackBackend::new(config)),
         BackendKind::ModularPipeline => {
             Arc::new(modular::ModularPipelineBackend::new(config, dotenv_path))
         }

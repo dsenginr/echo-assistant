@@ -52,6 +52,7 @@ impl RingController {
             SessionState::Idle => "stop act_listening\n",
             SessionState::Connecting => "play act_thinking\n",
             SessionState::Listening => "play act_listening\n",
+            SessionState::Thinking => "play act_thinking\n",
             SessionState::Speaking => "play act_speaking\n",
             SessionState::Error => "play act_error 3\n",
         }
@@ -727,6 +728,10 @@ mod tests {
         assert_eq!(
             RingController::command_for_state(SessionState::Listening),
             "play act_listening\n"
+        );
+        assert_eq!(
+            RingController::command_for_state(SessionState::Thinking),
+            "play act_thinking\n"
         );
         assert_eq!(
             RingController::command_for_state(SessionState::Speaking),
