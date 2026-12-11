@@ -145,6 +145,30 @@ Do not run `status --live` or `ask` while `dotdot run` is linked: Muse knows the
 
 `dotdot muse pair` arrives with M4; until then a pairing made by Meta's tool can be copied into the state directory.
 
+## Bluetooth LE peripheral (pairing)
+
+`src/muse/ble/gatt.rs` is the BlueZ side of `dotdot muse pair`, a port of the SDK's `ble_server.py` on `zbus` (pure Rust, no libdbus). It registers one GATT application and one LE advertisement over the system bus.
+
+| Item | Value |
+|---|---|
+| Service | `7fdd3d1c-38ea-46cf-8b46-314ecf5f240c` (primary) |
+| RX (phone writes) | `4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01`, flags `write`, `write-without-response` |
+| TX (device notifies) | `d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c`, flags `read`, `notify` |
+| Advertisement | peripheral, `LocalName` = BLE name (`MuseGadget` + 6 hex digits), the service UUID, manufacturer data `{0xFFFF: [flag]}` (1 = already paired; informational) |
+| Paths | app `/org/musegadget/app0`, advertisement `/org/musegadget/advertisement0` |
+| Notify pacing | 50 ms between packets; the packet size comes from the negotiated MTU (`mtu - 3`, at most 160) |
+
+While the window is open the adapter is powered on, its alias is the BLE name and pairing is off; alias and pairable are put back when it closes. The MTU is 23 until the first write reports one.
+
+BlueZ needs:
+
+- `bluetoothd` running, with an adapter that offers `GattManager1` and `LEAdvertisingManager1` (LE advertising works on the Dot, see Nura's kernel patch 0089).
+- `[GATT]` `ExchangeMTU = 256` (or more) in `/etc/bluetooth/main.conf`. The Muse app writes `MTU - 3` byte packets. `dotdot satellite check` reports this as `bluez_exchange_mtu` (`OK`, or `WARN` when the file is missing, unreadable, lacks the key or has a smaller value). It never changes the file; edit it yourself and restart bluetoothd.
+
+Errors name what to check: bluetoothd not running, adapter powered off, no LE advertising support, another application already registered at the path.
+
+Tests run a fake BlueZ on a private `dbus-daemon`; they are skipped when `dbus-daemon` is not installed. Real radio behaviour (a phone connecting, the negotiated MTU, notifications reaching the app) can only be checked on the Dot.
+
 ## Setup
 
 TODO

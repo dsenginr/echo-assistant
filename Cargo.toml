@@ -40,6 +40,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
 uuid = { version = "=1.26.1", features = ["v4"] }
 x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3.19"

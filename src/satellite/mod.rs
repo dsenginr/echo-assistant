@@ -16,6 +16,12 @@ use crate::satellite::hardware::{
 };
 use crate::satellite::wakeword::validate_sherpa_runtime;
 
+/// BlueZ's main configuration, where `[GATT] ExchangeMTU` is read.
+pub const BLUEZ_MAIN_CONF: &str = "/etc/bluetooth/main.conf";
+/// The smallest `ExchangeMTU` that lets the Muse app pair (it needs 160 byte
+/// packets plus the 3 byte ATT header; the SDK sets 256).
+const MIN_EXCHANGE_MTU: u32 = 256;
+
 const REQUIRED_CHECKS: &[&str] = &[
     "auth_token",
     "call_mic_sock",
@@ -24,6 +30,50 @@ const REQUIRED_CHECKS: &[&str] = &[
     "pipewire_runtime_dir",
     "playback_binary",
 ];
+
+/// Report whether BlueZ's `[GATT] ExchangeMTU` is at least 256, which native
+/// Muse pairing needs. A warning, never a failure, and the file is only read.
+fn check_exchange_mtu(path: &Path) -> (&'static str, String) {
+    const FIX: &str = "set `ExchangeMTU = 256` under [GATT] in /etc/bluetooth/main.conf and restart bluetoothd (only needed for `dotdot muse pair`)";
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => {
+            return (
+                "WARN",
+                format!("cannot read {}: {err}; {FIX}", path.display()),
+            );
+        }
+    };
+    let mut in_gatt = false;
+    let mut value = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') || line.is_empty() {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_gatt = section.trim() == "GATT";
+        } else if in_gatt
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "ExchangeMTU"
+        {
+            value = val.trim().parse::<u32>().ok();
+        }
+    }
+    match value {
+        Some(mtu) if mtu >= MIN_EXCHANGE_MTU => {
+            ("OK", format!("ExchangeMTU = {mtu} ({})", path.display()))
+        }
+        Some(mtu) => (
+            "WARN",
+            format!("ExchangeMTU = {mtu} is below {MIN_EXCHANGE_MTU}; {FIX}"),
+        ),
+        None => (
+            "WARN",
+            format!("ExchangeMTU not set in {}; {FIX}", path.display()),
+        ),
+    }
+}
 
 pub fn run_satellite_check(
     config: &AppConfig,
@@ -146,6 +196,9 @@ pub fn run_satellite_check(
         }
     }
 
+    let (status, detail) = check_exchange_mtu(Path::new(BLUEZ_MAIN_CONF));
+    rows.push(("bluez_exchange_mtu", status, detail));
+
     println!("{:<22} {:<10} DETAIL", "CHECK", "STATUS");
     println!(
         "{:<22} {:<10} {}",
@@ -191,4 +244,38 @@ pub async fn run_satellite_daemon(config: AppConfig, dotenv_path: Option<&Path>)
     });
 
     SatelliteDaemon::new(config, token).run(shutdown_rx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(text: Option<&str>) -> (&'static str, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.conf");
+        if let Some(text) = text {
+            std::fs::write(&path, text).unwrap();
+        }
+        check_exchange_mtu(&path)
+    }
+
+    #[test]
+    fn exchange_mtu_ok_when_256_or_more_in_gatt_section() {
+        assert_eq!(check(Some("[GATT]\nExchangeMTU = 256\n")).0, "OK");
+        assert_eq!(
+            check(Some("[General]\nName=x\n[GATT]\n ExchangeMTU=517 \n")).0,
+            "OK"
+        );
+    }
+
+    #[test]
+    fn exchange_mtu_warns_when_small_missing_commented_or_wrong_section() {
+        assert_eq!(check(Some("[GATT]\nExchangeMTU = 185\n")).0, "WARN");
+        assert_eq!(check(Some("[GATT]\n#ExchangeMTU = 256\n")).0, "WARN");
+        assert_eq!(check(Some("[General]\nExchangeMTU = 256\n")).0, "WARN");
+        assert_eq!(check(Some("")).0, "WARN");
+        let (status, detail) = check(None);
+        assert_eq!(status, "WARN");
+        assert!(detail.contains("cannot read"), "{detail}");
+    }
 }

@@ -209,7 +209,7 @@ New module tree `src/muse/` (Appendix B maps each file to its SDK source):
 
 ### M4 — Native pairing over Bluetooth (L, can start alongside M3)
 
-- `pairing/crypto.rs` (v5, with `p256`, `hkdf`, `aes-gcm`, `sha2`), `pairing/framing.rs`, `pairing/setup.rs` (`get_device_info`, hello, encrypted records, client-finished, `wifi_scan` reporting the network the Dot is already on, `provision_v2` → verify with `fetch_vms` → save, unpair), `pairing/gatt.rs` (BlueZ over D-Bus with `bluer`: the GATT app, plus an LE advertisement with manufacturer data `0xFFFF` as the paired flag).
+- `pairing/crypto.rs` (v5, with `p256`, `hkdf`, `aes-gcm`, `sha2`), `pairing/framing.rs`, `pairing/setup.rs` (`get_device_info`, hello, encrypted records, client-finished, `wifi_scan` reporting the network the Dot is already on, `provision_v2` → verify with `fetch_vms` → save, unpair), `pairing/gatt.rs` (BlueZ over D-Bus with `zbus`: the GATT app, plus an LE advertisement with manufacturer data `0xFFFF` as the paired flag).
 - `dotdot muse pair [--force]`: opens a 10-minute window, prints the BLE name, shows a pairing animation on the ring, ends on success or timeout.
 - BlueZ MTU: `dotdot satellite check` reports whether `/etc/bluetooth/main.conf` has `[GATT] ExchangeMTU = 256`. Nura manages that file, so changing it is a step you approve, not something deploy does silently.
 - Tests: `link_pairing_v5.json` vectors; the setup-command state machine against a fake transport.
@@ -418,7 +418,7 @@ wake_word_phrase = "hey muse"       # sherpa only
 | `pairing.py` | 490 | `src/muse/pairing/crypto.rs` | M4 |
 | `ble_setup.py`, `pair.py` | 541 | `src/muse/pairing/setup.rs` | M4 |
 | `ble_framing.py` | 83 | `src/muse/pairing/framing.rs` | M4 |
-| `ble_server.py` | 348 | `src/muse/pairing/gatt.rs` (`bluer`) | M4 |
+| `ble_server.py` | 348 | `src/muse/ble/gatt.rs` (`zbus`, pure Rust; `bluer` needs the C libdbus) | M4 |
 | ESP32 `muse_chat_session.cpp` (per-message TTS queue), `muse_chat_link.c` (voice note) | reference | `src/backends/muse.rs` | M5 |
 | `voice_call.py`, `voice_gate.py` | 1,155 | `src/muse/voice_call.rs` | M8 |
 | `wakeword.py` (C API only) | 271 | `src/satellite/wakeword.rs` (`muse` engine) | M7 |
