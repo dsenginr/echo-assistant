@@ -4,12 +4,17 @@
 //! in [`MUSE_SDK_COMMIT`]; golden vectors under `tests/vectors/muse/` are
 //! generated from that commit and checked byte-for-byte by the unit tests.
 
+pub mod api;
 pub mod connection;
 pub mod envelope;
 pub mod framing;
+pub mod link;
 pub mod noise;
 pub mod proto;
+pub mod service;
+pub mod state;
 pub mod transport;
+pub mod turn;
 
 /// The `facebookincubator/muse-gadget-sdk` commit this port follows.
 pub const MUSE_SDK_COMMIT: &str = "32258a9ad96e25523be1d6b36817df13ce5606a6";
