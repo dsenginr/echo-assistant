@@ -44,7 +44,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use url::Url;
@@ -514,6 +516,13 @@ impl StreamState {
         loop {
             {
                 let g = self.lock();
+                // A response stream's head stays valid when a reset follows it
+                // (the SDK's `ready` future); the others fail on any error.
+                if matches!(self.kind, StreamKind::Http { .. })
+                    && let Some(s) = g.status
+                {
+                    return Ok((s, g.headers.clone()));
+                }
                 if let Some(e) = &g.error {
                     return Err(e.clone());
                 }
@@ -920,7 +929,12 @@ async fn writer_task(
         }
     }
     let _ = tokio::time::timeout(CLOSE_GRACE, async {
-        let _ = sink.send(Message::Close(None)).await;
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            })))
+            .await;
         let _ = sink.close().await;
     })
     .await;
@@ -1246,6 +1260,11 @@ impl Connection {
         service: ServiceType,
         reason: &str,
     ) -> Result<(), RequestError> {
+        let state = self.shared().lock_table().map.get(&stream_id).cloned();
+        if let Some(state) = state {
+            // The handle must not send a second reset when it is closed.
+            state.lock().reset_requested = true;
+        }
         let (tx, rx) = oneshot::channel();
         self.shared()
             .enqueue_reset(service, stream_id, reason, Some(tx))?;
@@ -1647,7 +1666,7 @@ impl StreamingRequest {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .input_eof_sent;
-            ended && sent
+            (ended && sent) || self.state.lock().reset_requested
         };
         if !finished {
             let _ = tokio::time::timeout(
