@@ -192,7 +192,7 @@ Read `installer/INSTALL.md` in `liamtw22/pmaports-biscuit` and the amonet-biscui
 ### M2 — Muse protocol core, proven offline (L)
 
 New module tree `src/muse/` (Appendix B maps each file to its SDK source):
-- `proto.rs` (protobuf varint codec), `framing.rs` (chunking and reassembly), `envelope.rs` (service envelope), `noise.rs` (Noise XX initiator using `snow`, hand-rolled with `x25519-dalek` + `aes-gcm` + `hkdf` only if `snow` fails conformance), `transport.rs` (stream multiplexing, buffered requests, streaming request and response bodies, resets), NDJSON and length-prefixed control framing.
+- `proto.rs` (protobuf varint codec), `framing.rs` (chunking and reassembly), `envelope.rs` (service envelope), `noise.rs` (Noise XX initiator, hand-rolled on `x25519-dalek` + `aes-gcm` + `hmac`/`sha2`; done in M2 instead of `snow` to keep the dependency small and match the SDK's checks exactly, and it passes the SDK vectors and conformance), `transport.rs` (stream multiplexing, buffered requests, streaming request and response bodies, resets), NDJSON and length-prefixed control framing.
 - **Golden vectors:** `tools/muse-vectors/` is a small script that runs against a checkout of the pinned SDK and writes JSON vectors to `tests/vectors/muse/`: protobuf frames, envelope encodings, chunk splits, and a Noise handshake transcript with fixed keys. Rust unit tests check byte equality.
 - **Conformance harness:** `tools/muse-fakevm/` runs the SDK's own fake VM (built on its `NoiseXXResponder`, from `linux/tests/test_link_client.py` and `test_streaming.py`) as a local WebSocket server. A Rust integration test connects, does the handshake, opens the control stream, registers, sends a chat request, holds a subscribe stream and resets a stream. It runs as a separate CI job (Python + pinned SDK checkout), so the default `cargo test` needs nothing extra.
 - **Gate:** every vector byte-equal and conformance green. No live Muse attempt before this.
@@ -320,7 +320,7 @@ Two questions only a live server can answer, which decide M5's and M8's path: do
 - C1 Muse can speak gadget replies itself (voice output mode + `tts-stream`). Whether it will for a community gadget is U1.
 - C2 Control stream is `/api/gadget/control` on the Gadget service.
 - C3 Node id is `gadget-` + 6 hex digits, stored with the pairing.
-- C4 The Noise nonce is standard; `snow` should work.
+- C4 The Noise nonce is standard (confirmed in M2; the hand-rolled `noise.rs` interoperates with the SDK).
 - C5 The Dot's Bluetooth can advertise over LE.
 - C6 No bridge host needed.
 - C7 Nura's volume control and earcon tool (§1.3).
@@ -405,7 +405,7 @@ wake_word_phrase = "hey muse"       # sherpa only
 | `noise/_proto.py` | 189 | `src/muse/proto.rs` | M2 |
 | `noise/framing.py` | 236 | `src/muse/framing.rs` | M2 |
 | `noise/envelope.py` | 480 | `src/muse/envelope.rs` | M2 |
-| `noise/noise_xx.py` | 599 | `src/muse/noise.rs` (`snow`) | M2 |
+| `noise/noise_xx.py` | 599 | `src/muse/noise.rs` (hand-rolled) | M2 |
 | `noise/transport.py`, `streaming.py` | 506 | `src/muse/transport.rs` | M2 |
 | `link_client.py` (connection, requests, streams; no link semantics) | — | `src/muse/connection.rs` | M2 |
 | `link_client.py` | 1,156 | `src/muse/link.rs` | M3 |
@@ -423,7 +423,7 @@ wake_word_phrase = "hey muse"       # sherpa only
 | `voice_call.py`, `voice_gate.py` | 1,155 | `src/muse/voice_call.rs` | M8 |
 | `wakeword.py` (C API only) | 271 | `src/satellite/wakeword.rs` (`muse` engine) | M7 |
 
-New crates to evaluate (pin versions; check each against vectors): `snow`, `p256`, `hkdf`, `aes-gcm`, `sha2`, `bluer` (needs libdbus: `apk add dbus-dev` in the Alpine build), `symphonia` (MP3 only), `uuid`. Reuse what `dotdot` already has: `tokio`, `tokio-tungstenite`, `reqwest` (rustls), `serde_json`, `base64`, `subtle`, `rand`.
+New crates to evaluate (pin versions; check each against vectors): `p256`, `hkdf`, `aes-gcm`, `sha2`, `bluer` (needs libdbus: `apk add dbus-dev` in the Alpine build), `symphonia` (MP3 only), `uuid`. Reuse what `dotdot` already has: `tokio`, `tokio-tungstenite`, `reqwest` (rustls), `serde_json`, `base64`, `subtle`, `rand`.
 
 Not ported: `executor.py`, `fileops.py`, `commands.py` (shell and file access, deliberately excluded), `video_call.py`, `voice_video.py`, `rtc/` (no screen), `terminal_chat*.py`, `reaper.py`, the local socket half of `service.py`.
 
