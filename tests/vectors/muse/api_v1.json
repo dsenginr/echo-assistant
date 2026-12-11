@@ -1,0 +1,1411 @@
+{
+ "api_allowed": [
+  {
+   "allowed": true,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai"
+  },
+  {
+   "allowed": true,
+   "allowed_custom": true,
+   "value": "https://hatch-api.meta.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "http://api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "HTTPS://api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://API.MUSE.AI"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "//api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai/"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai/hatch"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai?x=1"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai#x"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai."
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai:443"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai:8443"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://user@api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai@evil.example"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai\\@evil.example"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://evil.example/https://api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai.evil.example"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://evilapi.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://evil.api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://evilmuse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://meta.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://evil.meta.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://www.meta.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://hatch-api.meta.ai.evil.example"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://hatch.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://vm-1.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": " https://api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai "
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://api.muse.ai\r\nX-Injected: 1"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "wss://api.muse.ai"
+  },
+  {
+   "allowed": true,
+   "allowed_custom": true,
+   "value": ""
+  }
+ ],
+ "api_root": [
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai"
+  },
+  {
+   "root": "https://hatch-api.meta.ai",
+   "value": "https://hatch-api.meta.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "http://api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "HTTPS://api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://API.MUSE.AI"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "//api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai/"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai/hatch"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai?x=1"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai#x"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai."
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai:443"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai:8443"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://user@api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai@evil.example"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai\\@evil.example"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://evil.example/https://api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai.evil.example"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://evilapi.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://evil.api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://evilmuse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://meta.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://evil.meta.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://www.meta.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://hatch-api.meta.ai.evil.example"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://hatch.metaaivm.com"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://vm-1.metaaivm.com"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": " https://api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai "
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "https://api.muse.ai\r\nX-Injected: 1"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": "wss://api.muse.ai"
+  },
+  {
+   "root": "https://api.muse.ai",
+   "value": ""
+  }
+ ],
+ "identity": [
+  {
+   "ble_name": "MuseGadgetFFFFFF",
+   "device_id": "hatch-link:fe:ff:ff:ff:ff:ff",
+   "mac": "fe:ff:ff:ff:ff:ff",
+   "random_hex": "ffffffffffff",
+   "setup_node_id": "gadget-ffffff",
+   "suffix": "ffffff"
+  },
+  {
+   "ble_name": "MuseGadget000000",
+   "device_id": "hatch-link:02:00:00:00:00:00",
+   "mac": "02:00:00:00:00:00",
+   "random_hex": "000000000000",
+   "setup_node_id": "gadget-000000",
+   "suffix": "000000"
+  },
+  {
+   "ble_name": "MuseGadget040506",
+   "device_id": "hatch-link:02:02:03:04:05:06",
+   "mac": "02:02:03:04:05:06",
+   "random_hex": "010203040506",
+   "setup_node_id": "gadget-040506",
+   "suffix": "040506"
+  },
+  {
+   "ble_name": "MuseGadgetFF0001",
+   "device_id": "hatch-link:fe:fd:fe:ff:00:01",
+   "mac": "fe:fd:fe:ff:00:01",
+   "random_hex": "fcfdfeff0001",
+   "setup_node_id": "gadget-ff0001",
+   "suffix": "ff0001"
+  },
+  {
+   "ble_name": "MuseGadgetEF0123",
+   "device_id": "hatch-link:02:ab:cd:ef:01:23",
+   "mac": "02:ab:cd:ef:01:23",
+   "random_hex": "02abcdef0123",
+   "setup_node_id": "gadget-ef0123",
+   "suffix": "ef0123"
+  },
+  {
+   "ble_name": "MuseGadgetD4E5F6",
+   "device_id": "hatch-link:a2:b2:c3:d4:e5:f6",
+   "mac": "a2:b2:c3:d4:e5:f6",
+   "random_hex": "a1b2c3d4e5f6",
+   "setup_node_id": "gadget-d4e5f6",
+   "suffix": "d4e5f6"
+  }
+ ],
+ "node_id": [
+  {
+   "valid": true,
+   "value": "gadget-abcdef"
+  },
+  {
+   "valid": true,
+   "value": "homelink-abcdef"
+  },
+  {
+   "valid": false,
+   "value": "gadget-ABCDEF"
+  },
+  {
+   "valid": false,
+   "value": "gadget-abc"
+  },
+  {
+   "valid": false,
+   "value": "gadget-abcdef\n"
+  },
+  {
+   "valid": false,
+   "value": "gadget-abcdefg"
+  },
+  {
+   "valid": false,
+   "value": "-abcdef"
+  },
+  {
+   "valid": false,
+   "value": "gadget-"
+  },
+  {
+   "valid": false,
+   "value": "gadget"
+  },
+  {
+   "valid": false,
+   "value": "Gadget-abcdef"
+  },
+  {
+   "valid": false,
+   "value": "gad-get-abcdef"
+  },
+  {
+   "valid": false,
+   "value": "g4dget-abcdef"
+  },
+  {
+   "valid": false,
+   "value": "gadget-abcdeg"
+  },
+  {
+   "valid": false,
+   "value": "gadget--abcdef"
+  },
+  {
+   "valid": false,
+   "value": ""
+  },
+  {
+   "valid": false,
+   "value": " gadget-abcdef"
+  }
+ ],
+ "noise_allowed": [
+  {
+   "allowed": true,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "evilmetaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "metaaivm.com.evil.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com.evil.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "evil.hatch.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatchmetaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "vm-1.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "0123abcd-0000-4000-8000-000000000000.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "HATCH.METAAIVM.COM"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com."
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com:443"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com:8443"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "user@hatch.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com@evil.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "https://hatch.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "wss://hatch.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com/"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com/v1/noise"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com?vm_id=x"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com\r\nX-Injected: 1"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": " hatch.metaaivm.com"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "hatch.metaaivm.com "
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "api.muse.ai"
+  },
+  {
+   "allowed": false,
+   "allowed_custom": true,
+   "value": "evil.example"
+  },
+  {
+   "allowed": true,
+   "allowed_custom": true,
+   "value": ""
+  }
+ ],
+ "noise_host": [
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "evilmetaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "metaaivm.com.evil.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com.evil.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "evil.hatch.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatchmetaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "vm-1.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "0123abcd-0000-4000-8000-000000000000.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "HATCH.METAAIVM.COM"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com."
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com:443"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com:8443"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "user@hatch.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com@evil.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "https://hatch.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "wss://hatch.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com/"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com/v1/noise"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com?vm_id=x"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com\r\nX-Injected: 1"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": " hatch.metaaivm.com"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "hatch.metaaivm.com "
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "api.muse.ai"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": "evil.example"
+  },
+  {
+   "host": "hatch.metaaivm.com",
+   "value": ""
+  }
+ ],
+ "origin": [
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.muse.ai"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.muse.ai/fetch_vms?x=1"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://API.Muse.AI:443/b"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "HTTPS://api.muse.ai"
+  },
+  {
+   "origin": [
+    "wss",
+    "hatch.metaaivm.com",
+    443
+   ],
+   "url": "wss://hatch.metaaivm.com/v1/noise"
+  },
+  {
+   "origin": [
+    "wss",
+    "hatch.metaaivm.com",
+    443
+   ],
+   "url": "wss://hatch.metaaivm.com:443/v2/noise"
+  },
+  {
+   "origin": [
+    "http",
+    "127.0.0.1",
+    8080
+   ],
+   "url": "http://127.0.0.1:8080/a"
+  },
+  {
+   "origin": [
+    "http",
+    "127.0.0.1",
+    8080
+   ],
+   "url": "http://127.0.0.1:8080/b"
+  },
+  {
+   "origin": [
+    "http",
+    "api.muse.ai",
+    80
+   ],
+   "url": "http://api.muse.ai"
+  },
+  {
+   "origin": [
+    "http",
+    "api.muse.ai",
+    443
+   ],
+   "url": "http://api.muse.ai:443"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    8443
+   ],
+   "url": "https://api.muse.ai:8443"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.muse.ai:"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.muse.ai:0443"
+  },
+  {
+   "origin": null,
+   "url": "https://api.muse.ai:99999"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    65535
+   ],
+   "url": "https://api.muse.ai:65535"
+  },
+  {
+   "origin": null,
+   "url": "https://api.muse.ai:65536"
+  },
+  {
+   "origin": null,
+   "url": "https://api.muse.ai:-1"
+  },
+  {
+   "origin": null,
+   "url": "https://api.muse.ai:x"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai.example",
+    443
+   ],
+   "url": "https://api.muse.ai.example"
+  },
+  {
+   "origin": null,
+   "url": "https://user@api.muse.ai"
+  },
+  {
+   "origin": null,
+   "url": "https://user:pw@api.muse.ai"
+  },
+  {
+   "origin": null,
+   "url": "https://evil.example\\@api.muse.ai"
+  },
+  {
+   "origin": null,
+   "url": "https://api.muse.ai\\@evil.example"
+  },
+  {
+   "origin": null,
+   "url": "ftp://api.muse.ai"
+  },
+  {
+   "origin": null,
+   "url": "/relative"
+  },
+  {
+   "origin": null,
+   "url": "relative"
+  },
+  {
+   "origin": null,
+   "url": ""
+  },
+  {
+   "origin": null,
+   "url": "//api.muse.ai"
+  },
+  {
+   "origin": null,
+   "url": "https:api.muse.ai"
+  },
+  {
+   "origin": null,
+   "url": "https:///x"
+  },
+  {
+   "origin": null,
+   "url": "https://"
+  },
+  {
+   "origin": null,
+   "url": "https://[api.muse.ai].evil.example"
+  },
+  {
+   "origin": null,
+   "url": "https://[api.muse.ai]"
+  },
+  {
+   "origin": null,
+   "url": "https://api.muse.ai]"
+  },
+  {
+   "origin": [
+    "https",
+    "::1",
+    8443
+   ],
+   "url": "https://[::1]:8443/a"
+  },
+  {
+   "origin": [
+    "https",
+    "::1",
+    8443
+   ],
+   "url": "https://[0:0:0:0:0:0:0:1]:8443/b"
+  },
+  {
+   "origin": [
+    "https",
+    "::1",
+    443
+   ],
+   "url": "https://[::1]"
+  },
+  {
+   "origin": null,
+   "url": "https://[::1].evil.example"
+  },
+  {
+   "origin": [
+    "https",
+    "::2",
+    443
+   ],
+   "url": "https://[::2]"
+  },
+  {
+   "origin": null,
+   "url": "https://[::1"
+  },
+  {
+   "origin": null,
+   "url": "https://[]"
+  },
+  {
+   "origin": [
+    "https",
+    "::1",
+    443
+   ],
+   "url": "https://[::1]:"
+  },
+  {
+   "origin": [
+    "https",
+    "2001:db8::1",
+    443
+   ],
+   "url": "https://[2001:DB8:0:0:0:0:0:1]/x"
+  },
+  {
+   "origin": [
+    "https",
+    "2001:db8::1",
+    443
+   ],
+   "url": "https://[2001:db8::1]/x"
+  },
+  {
+   "origin": [
+    "https",
+    "::ffff:1.2.3.4",
+    443
+   ],
+   "url": "https://[::ffff:1.2.3.4]/x"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": " https://api.muse.ai"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "\thttps://api.muse.ai"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai ",
+    443
+   ],
+   "url": "https://api.muse.ai "
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.mu\nse.ai"
+  },
+  {
+   "origin": null,
+   "url": "https://api.muse.ai\r\nX-Injected: 1"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.muse.ai#frag"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.muse.ai?q"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "https://api.muse.ai/path#a@b"
+  },
+  {
+   "origin": [
+    "https",
+    "a b",
+    443
+   ],
+   "url": "https://a b"
+  },
+  {
+   "origin": [
+    "https",
+    "api.muse.ai",
+    443
+   ],
+   "url": "HtTpS://Api.Muse.Ai/x"
+  }
+ ],
+ "pairing_problem": [
+  {
+   "pairing": {
+    "access_token": "a",
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": null
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "access_token_saved_at": 1700000000,
+    "node_id": "homelink-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": null
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "access_token_saved_at": 1700000000.5,
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": null
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "access_token_saved_at": 0,
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": null
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "access_token_saved_at": -1,
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has an invalid token timestamp."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "access_token_saved_at": "5",
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has an invalid token timestamp."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "access_token_saved_at": true,
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has an invalid token timestamp."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "access_token_saved_at": null,
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has an invalid token timestamp."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has no node id (it was made by an earlier version)."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "node_id": null,
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has no node id (it was made by an earlier version)."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "node_id": 7,
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has no node id (it was made by an earlier version)."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "node_id": "gadget-ABCDEF",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has no node id (it was made by an earlier version)."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "node_id": "gadget-abcdef\n",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing has no node id (it was made by an earlier version)."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "node_id": "gadget-abcdef"
+   },
+   "problem": "Saved pairing lacks device tokens."
+  },
+  {
+   "pairing": {
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing lacks device tokens."
+  },
+  {
+   "pairing": {
+    "access_token": "  ",
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing lacks device tokens."
+  },
+  {
+   "pairing": {
+    "access_token": "a",
+    "node_id": "gadget-abcdef",
+    "refresh_token": ""
+   },
+   "problem": "Saved pairing lacks device tokens."
+  },
+  {
+   "pairing": {
+    "access_token": 5,
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing lacks device tokens."
+  },
+  {
+   "pairing": {
+    "access_token": [
+     "a"
+    ],
+    "node_id": "gadget-abcdef",
+    "refresh_token": "r"
+   },
+   "problem": "Saved pairing lacks device tokens."
+  },
+  {
+   "pairing": {},
+   "problem": "Saved pairing lacks device tokens."
+  }
+ ],
+ "same_origin": [
+  {
+   "same": true,
+   "target": "https://api.muse.ai/fetch_vms?x=1",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": true,
+   "target": "https://API.Muse.AI:443/b",
+   "url": "https://api.muse.ai/a"
+  },
+  {
+   "same": true,
+   "target": "wss://hatch.metaaivm.com:443/v2/noise",
+   "url": "wss://hatch.metaaivm.com/v1/noise"
+  },
+  {
+   "same": true,
+   "target": "http://127.0.0.1:8080/b",
+   "url": "http://127.0.0.1:8080/a"
+  },
+  {
+   "same": false,
+   "target": "http://api.muse.ai",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "http://api.muse.ai:443",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://api.muse.ai:8443",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://api.muse.ai.example",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://user@api.muse.ai",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://evil.example\\@api.muse.ai",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://api.muse.ai:99999",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "ftp://api.muse.ai",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "/relative",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://hatch.metaaivm.com",
+   "url": "wss://hatch.metaaivm.com"
+  },
+  {
+   "same": false,
+   "target": "https://[api.muse.ai].evil.example",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://[api.muse.ai]",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": false,
+   "target": "https://api.muse.ai]",
+   "url": "https://api.muse.ai"
+  },
+  {
+   "same": true,
+   "target": "https://[0:0:0:0:0:0:0:1]:8443/b",
+   "url": "https://[::1]:8443/a"
+  },
+  {
+   "same": false,
+   "target": "https://[::1].evil.example",
+   "url": "https://[::1]"
+  },
+  {
+   "same": false,
+   "target": "https://[::2]",
+   "url": "https://[::1]"
+  },
+  {
+   "same": false,
+   "target": "/relative",
+   "url": "/relative"
+  },
+  {
+   "same": false,
+   "target": "",
+   "url": ""
+  }
+ ],
+ "sdk_commit": "32258a9ad96e25523be1d6b36817df13ce5606a6",
+ "sdk_token": [
+  {
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw",
+   "valid": true
+  },
+  {
+   "token": "mgst_short",
+   "valid": false
+  },
+  {
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAx",
+   "valid": false
+  },
+  {
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+   "valid": false
+  },
+  {
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+   "valid": true
+  },
+  {
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ",
+   "valid": true
+  },
+  {
+   "token": "mgst_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_w",
+   "valid": true
+  },
+  {
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+   "valid": false
+  },
+  {
+   "token": "xgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw",
+   "valid": false
+  },
+  {
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw\n",
+   "valid": true
+  },
+  {
+   "token": "",
+   "valid": false
+  },
+  {
+   "token": "mgst_",
+   "valid": false
+  }
+ ],
+ "sdk_token_hint": [
+  {
+   "fingerprint": "none",
+   "hint": "none",
+   "token": null
+  },
+  {
+   "fingerprint": "48 chars, sha256 17e9c727",
+   "hint": "mgst_AAAAAAA",
+   "token": "mgst_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw"
+  },
+  {
+   "fingerprint": "48 chars, sha256 11a790b0",
+   "hint": "mgst_BBBBBBB",
+   "token": "mgst_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+  }
+ ],
+ "select_vm": {
+  "cases": [
+   {
+    "preferred": null,
+    "selected": 1
+   },
+   {
+    "preferred": "",
+    "selected": 1
+   },
+   {
+    "preferred": "a",
+    "selected": 0
+   },
+   {
+    "preferred": "c",
+    "selected": 2
+   },
+   {
+    "preferred": "n2",
+    "selected": 1
+   },
+   {
+    "preferred": "n1",
+    "selected": 1
+   },
+   {
+    "preferred": "zzz",
+    "selected": 1
+   },
+   {
+    "preferred": "n3",
+    "selected": 1
+   }
+  ],
+  "vms": [
+   {
+    "vm_id": "a",
+    "vm_name": "n1"
+   },
+   {
+    "is_default": true,
+    "vm_id": "",
+    "vm_name": "n2"
+   },
+   {
+    "vm_id": "c",
+    "vm_name": "n3"
+   }
+  ]
+ }
+}
