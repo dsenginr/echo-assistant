@@ -1,6 +1,6 @@
 # Muse backend
 
-This document covers the planned `muse` voice backend: running Meta's Muse on the Echo Dot with the Dot's own microphone and speaker. It is a skeleton; sections marked TODO are filled in as the milestones in `museplan.md` land.
+This document covers the `muse` voice backend: running Meta's Muse natively on an Echo Dot 2nd Gen (Nura / postmarketOS) using the Dot's own microphone, speaker, buttons, and LED ring.
 
 ## What it is
 
@@ -20,7 +20,7 @@ Ported files carry the header described in `CONTRIBUTING.md`; attribution is in 
 
 ## Module map
 
-Planned `src/muse/` layout (see `museplan.md`, Appendix B):
+`src/muse/` and related modules (see `museplan.md`, Appendix B):
 
 | SDK file | Rust module | Milestone |
 |---|---|---|
@@ -304,4 +304,33 @@ Then set `muse_state_dir = "./muse-state"` under `[deploy]` in `config.local.tom
 
 ## Troubleshooting
 
-TODO
+### Service waits after power loss (`clock before 2026`)
+The Echo Dot 2nd Gen has no battery-backed RTC and boots with its clock reset to 2010. `MuseService` intentionally refuses to refresh tokens or open TLS connections until system time reaches 2026 (`clock gate`), polling every 5 s. Verify NTP sync (`chronyc tracking` or `ntpq -p`) and network connectivity; once the clock steps forward, `dotdot` reconnects automatically without re-pairing.
+
+### `dotdot muse pair` fails or the phone cannot see `MuseGadgetXXXXXX`
+1. Confirm `bluetoothd` is running (`rc-service bluetooth status`) and the adapter is powered on (`bluetoothctl show`).
+2. Check `/etc/bluetooth/main.conf` for `[GATT]` `ExchangeMTU = 256` (or higher), then restart `bluetoothd`. Run `dotdot satellite check` and look for `bluez_exchange_mtu: OK`.
+3. Confirm **Settings > Devices > Developer mode > Allow community devices** is enabled in the Muse phone app and `MUSE_SDK_TOKEN` (`mgst_…`) is set in `.env` (`0600`).
+4. If the Dot's Bluetooth hardware/kernel still cannot advertise or accept GATT writes, pair from another Linux machine with Bluetooth using the [Fallback: pairing on another Linux host](#fallback-pairing-on-another-linux-host) flow and deploy via `[deploy] muse_state_dir`.
+
+### Repeated `401` / `403` or `needs pairing`
+- `401` on `fetch_vms` triggers an automatic token refresh using `MUSE_SDK_TOKEN` and the saved `refresh_token`.
+- `401` on the refresh endpoint (or a `link.unpaired` event after removing the device in the Muse app) means the device token was revoked: `dotdot` deletes `pairing.json` and `dot.json` (preserving `identity.json`) and polls as unpaired. Re-pair with `dotdot muse pair`.
+- Check that `MUSE_SDK_TOKEN` in `/var/lib/dotdot/.env` has not been rotated or revoked at <https://gadgets.muse.ai>.
+
+### `tts-stream` returns `404` or is unavailable for community gadgets
+`LinkSession` automatically tries `/api/voice/tts-stream` and falls back to `/voice/tts-stream` on `404`. If both paths fail or Muse refuses voice-modality TTS for your account/device class, switch `[backends.muse]` to `mode = "realtime"` (uses `/voice/realtime` NDJSON audio streaming instead of per-message MP3 TTS).
+
+### `dotdot muse status --live` or `dotdot muse ask` disconnects the running Dot
+Muse identifies each gadget by a single `node_id`. Stop the `dotdot` OpenRC service (`rc-service dotdot stop`) before running `dotdot muse status --live` or `dotdot muse ask` from SSH, then start it again afterwards.
+
+### Action button / wake word does not trigger, or ring stays red
+- Check `/run/biscuit-audio/muted`: when the hardware mute button is active (`1`), Nura turns off the mic ADCs, the LED ring stays solid red, and `dotdot` hard-gates all uplink audio and clears any wake-word pre-roll buffer.
+- Run `dotdot satellite check` to verify Nura's sockets (`/run/biscuit-mic/assistant.sock`, `/run/biscuit-mic/call.sock`), LED FIFO (`/run/biscuit-ring/control`), evdev keypad (`mt6779-keypad`), volume control, and wake-word library (`libsherpa-onnx-c-api.so` or `libmuse_wakeword.so`).
+
+### Hardware verification & soak drills (A1–A11)
+Before daily use on a newly flashed Dot, walk through the acceptance table in `museplan.md` §6:
+- **Basic Q&A & follow-up (A1–A2):** 10 button-triggered questions plus follow-up within the 5 s window.
+- **Wake word & mute privacy (A3–A4, A11):** 10 quiet + 10 noisy `"Hey Muse"` triggers; verify zero uplink frames while muted or during 1 idle hour.
+- **Cancel & network recovery (A5–A6):** Action button mid-thinking / mid-speaking; drop Wi-Fi mid-turn and confirm automatic reconnect without restart.
+- **Soak, power-loss, remote unpair, and commands (A7–A10):** 72 h soak (verify >= 20 token rotations and flat RSS), unplug power and confirm NTP clock-gate recovery without re-pairing, remove device in the Muse app and confirm clean state wipe + re-pair, and exercise all 9 allowlisted `dot.*` commands from both voice and the Muse phone app.

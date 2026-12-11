@@ -2,7 +2,7 @@
 
 **Repo:** `dsenginr/echo-assistant` (fork of `buddyh/dotdot` v0.1.1)
 **Revised:** 2026-12-11. Replaces Muse's first draft (still in git history at commit `d7f67ca`).
-**Status:** M1–M8 software complete (hardware gates pending Nura bring-up); M9 and H1–H2 remain. The Dot is stock (still running Alexa).
+**Status:** M1–M9 software complete (`v0.2.0` release-ready); hardware bring-up (H1–H2) and live Dot acceptance/soak drills (A1–A11) remain once the Dot is flashed to Nura. The Dot is stock (still running Alexa).
 **Goal:** Say "Hey Muse" (or press the Action button) to a 2nd-gen Echo Dot, and your own Muse answers in its own voice from the Dot's speaker. No Alexa, no Amazon cloud, no OpenAI, and no extra computer that has to stay on.
 
 **Pinned sources (re-check before each milestone):**

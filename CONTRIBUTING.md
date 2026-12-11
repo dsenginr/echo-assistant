@@ -20,8 +20,8 @@ All pull requests are validated by GitHub Actions (`.github/workflows/ci.yml`). 
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
 ```
 
 To auto-format your changes:
@@ -47,22 +47,28 @@ dotdot/
 │   ├── pipewire.rs                    # Isolated PipeWire virtual mic/speaker bus
 │   ├── cdp.rs                         # Minimal Chrome DevTools Protocol client
 │   ├── bridge/                        # WebSocket bridge server + session lifecycle
-│   ├── backends/                      # Voice backends (`chatgpt-dot-call`, `modular-pipeline`, `loopback`)
-│   ├── muse/                          # Code ported from Meta's Muse Gadget SDK (see NOTICE)
-│   ├── satellite/                     # Echo Dot daemon (mic hub, LED ring, evdev, wake word)
+│   ├── backends/                      # Voice backends (`muse`, `chatgpt-dot-call`, `modular-pipeline`, `loopback`)
+│   ├── muse/                          # Muse Gadget protocol, service, commands, BLE pairing, realtime voice (see NOTICE)
+│   ├── satellite/                     # Echo Dot daemon (mic hub, LED ring, evdev, sherpa/muse wake word + pre-roll)
 │   └── cli/                           # `init`, `login`, `doctor`, `deploy`, `install-service`
+├── tests/
+│   ├── muse_conformance.rs            # End-to-end Rust client conformance suite against the SDK fake VM
+│   └── vectors/muse/                  # Deterministic golden vectors + verbatim SDK vectors
+├── tools/
+│   ├── muse-vectors/                  # Vector generators pinned to the SDK commit
+│   └── muse-fakevm/                   # Standalone fake Muse VM harness wrapping the SDK responder
 ├── deploy/
 │   ├── openrc/dotdot-satellite.initd  # OpenRC service for bridge-host mode (`satellite run`, CPU 1-3 pinned)
 │   ├── openrc/dotdot.initd            # OpenRC service for standalone mode (`dotdot run`, CPU 1-3 pinned)
 │   └── systemd/dotdot-bridge.service  # Host systemd user service
 ├── NOTICE                             # Third-party (Apache-2.0) attribution
 ├── docs/
-│   ├── MUSE.md                        # Muse backend notes (pinned SDK commit, module map)
-│   ├── SECURITY.md                    # Threat model & vulnerability reporting
+│   ├── MUSE.md                        # Muse backend setup, pairing, module map, troubleshooting
+│   ├── SECURITY.md                    # Threat model, Muse token hygiene & vulnerability reporting
 │   └── WAKEWORD.md                    # On-device `sherpa-onnx` wake-word guide
 └── .github/workflows/
-    ├── ci.yml                         # Format, clippy, and test checks on push/PR
-    └── release.yml                    # Tagged builds (`x86_64` + `aarch64-musl`) & GitHub Release
+    ├── ci.yml                         # Format, locked clippy/tests, and Muse conformance/vector reproducibility
+    └── release.yml                    # Tagged builds (`x86_64`, `aarch64-gnu`, `aarch64-musl`) & GitHub Release
 ```
 
 ---
@@ -89,7 +95,7 @@ The Echo Dot 2nd Gen runs postmarketOS (Alpine Linux, `aarch64`, musl libc). The
 
 Rust's `aarch64-unknown-linux-musl` target defaults to static C runtime linking (`+crt-static`). Under musl, statically linked binaries **cannot call `dlopen()` at runtime**.
 
-Because `dotdot` dynamically loads `libsherpa-onnx-c-api.so` via `libloading` (`dlopen`) when on-device wake word is enabled, the binary **must** be dynamically linked against musl's dynamic loader (`/lib/ld-musl-aarch64.so.1`).
+Because `dotdot` dynamically loads `libsherpa-onnx-c-api.so` or `libmuse_wakeword.so` via `libloading` (`dlopen`) when on-device wake word is enabled, the binary **must** be dynamically linked against musl's dynamic loader (`/lib/ld-musl-aarch64.so.1`).
 
 Verify the resulting binary before deploying:
 
@@ -116,6 +122,28 @@ satellite_binary_path = "target/aarch64-unknown-linux-musl/release/dotdot"
 
 - **`loopback` backend** (`[bridge] backend = "loopback"`, tuned via `[backends.loopback]`): each utterance the VAD captures is streamed straight back to the Dot's speaker. It needs no network or credentials and proves the mic hub, VAD, bridge link, speaker, ring, button and mute end to end.
 - **`dotdot run`** runs the bridge and the satellite in one process. The bridge binds an ephemeral `127.0.0.1` port (ignoring `bridge.host` / `bridge.port`) and is protected by a random per-process bearer token, so `DOTDOT_TOKEN` is not needed. It is what the `dotdot` OpenRC service runs; deploy it with `[deploy] mode = "standalone"`. Keep `dotdot bridge` + `dotdot satellite run` for the two-host layout.
+
+---
+
+## Muse Dependencies & Conformance Jobs
+
+### Dependencies (all pure Rust, no new C system libraries)
+The Muse backend adds only pure-Rust crates so `aarch64-unknown-linux-musl` cross-compilation needs no extra C headers or `pkg-config`:
+- **Noise XX & BLE pairing crypto:** `aes-gcm` (with `zeroize`), `x25519-dalek`, `p256`, `hkdf`, `hmac`, `sha2`, `zeroize` (pinned to exact audited versions in `Cargo.toml`).
+- **BlueZ D-Bus GATT peripheral:** `zbus` (`default-features = false, features = ["tokio"]`, pure Rust — no `libdbus`).
+- **MP3 TTS decoding:** `symphonia` (`default-features = false, features = ["mp3"]`).
+- **Identifiers:** `uuid` (`v4`).
+
+Keep `Cargo.lock` up to date whenever `Cargo.toml` changes: both CI (`ci.yml`) and tagged release builds (`release.yml`) pass `--locked`.
+
+### Vector Reproducibility & Fake VM Conformance (`muse-conformance` CI job)
+In addition to `Format, Clippy & Test`, `.github/workflows/ci.yml` runs `muse-conformance` against a checkout of `facebookincubator/muse-gadget-sdk` pinned to commit `32258a9ad96e25523be1d6b36817df13ce5606a6`:
+
+1. **Vector reproducibility:** Regenerates every `tools/muse-vectors/gen_*.py` into a temporary directory and asserts byte-for-byte equality with `tests/vectors/muse/*_v1.json`.
+2. **Fake VM conformance:** Runs `cargo test --test muse_conformance -- --ignored` against `tools/muse-fakevm/fakevm.py` (the SDK's own Noise responder, framing, and envelope code behind a real `websockets` server).
+3. **Verbatim SDK vectors:** Runs `cargo test --lib muse::ble -- --ignored` and `cargo test --lib muse::voice_call -- --ignored` to verify `tests/vectors/muse/link_pairing_v5.json` and `tests/vectors/muse/realtime_voice.json` match the SDK checkout verbatim.
+
+See [`docs/MUSE.md`](docs/MUSE.md#regenerating-vectors) for local commands.
 
 ---
 
