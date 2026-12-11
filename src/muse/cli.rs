@@ -1101,14 +1101,9 @@ mod tests {
 
         // Cancellation returns None before the timeout expires.
         let (_tx1, rx1) = tokio::sync::mpsc::channel(4);
-        let cancelled = drive_pair_window(
-            &controller,
-            rx1,
-            |_| async {},
-            async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            },
-        )
+        let cancelled = drive_pair_window(&controller, rx1, |_| async {}, async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
         .await;
         assert_eq!(cancelled, None);
 
