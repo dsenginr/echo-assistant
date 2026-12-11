@@ -43,6 +43,8 @@ x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
 
 [dev-dependencies]
 tempfile = "3.19"
+# `start_paused` for the Muse service tests: a feature of the existing dependency.
+tokio = { version = "1.44", features = ["full", "test-util"] }
 
 [profile.release]
 opt-level = "s"

@@ -1,6 +1,7 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -14,7 +15,9 @@ use dotdot_bridge::bridge::init::run_init;
 use dotdot_bridge::bridge::server::BridgeServer;
 use dotdot_bridge::bridge::service::run_install_service;
 use dotdot_bridge::bridge::standalone::run_standalone;
-use dotdot_bridge::config::{AppConfig, resolve_dotenv_path};
+use dotdot_bridge::config::{AppConfig, MuseConfig, resolve_dotenv_path};
+use dotdot_bridge::muse::cli as muse_cli;
+use dotdot_bridge::muse::state::StateStore;
 use dotdot_bridge::satellite::{run_satellite_check, run_satellite_daemon};
 
 #[derive(Parser, Debug)]
@@ -108,6 +111,51 @@ enum Commands {
     Satellite {
         #[command(subcommand)]
         command: SatelliteCommands,
+    },
+    /// Muse link commands: status, unpair, one-shot questions.
+    Muse {
+        /// Directory of the Muse state (default: `[backends.muse] state_dir`).
+        #[arg(long, global = true)]
+        state_dir: Option<PathBuf>,
+        /// Config file (default: ./config.local.toml when it exists).
+        #[arg(long, global = true)]
+        config: Option<PathBuf>,
+        #[arg(long, global = true)]
+        dotenv: Option<PathBuf>,
+        #[command(subcommand)]
+        command: MuseCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MuseCommands {
+    /// Show the pairing, token age, clock and device identity (never a token).
+    Status {
+        /// Also connect once and check that Muse accepts the registration.
+        /// Do not use while `dotdot run` is linked: Muse knows one connection
+        /// per device.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Remove the pairing and the owner's data; the device identity stays.
+    Unpair,
+    /// Send one message (or a WAV voice note) to Muse and print the answer.
+    ///
+    /// Exit codes: 0 answered, 1 not (surely) delivered, 2 usage error,
+    /// 3 sent but no complete answer. Do not use while `dotdot run` is linked.
+    Ask {
+        /// The question (with --wav: a caption sent before the audio).
+        #[arg(required_unless_present = "wav")]
+        text: Option<String>,
+        /// A WAV voice note (at most 2 MiB) to send.
+        #[arg(long)]
+        wav: Option<PathBuf>,
+        /// Ask for a spoken reply and write its MP3 here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Seconds to wait for the answer, 1 to 600.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=600))]
+        wait: u64,
     },
 }
 
@@ -308,5 +356,65 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Commands::Muse {
+            state_dir,
+            config,
+            dotenv,
+            command,
+        } => run_muse(state_dir, config, dotenv, command).await,
     }
+}
+
+/// `dotdot muse ...`: the config is optional (defaults work on the Dot).
+async fn run_muse(
+    state_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    dotenv: Option<PathBuf>,
+    command: MuseCommands,
+) -> Result<ExitCode> {
+    let default_config = PathBuf::from("config.local.toml");
+    let config_path = match config {
+        Some(path) => Some(path),
+        None => default_config.is_file().then_some(default_config.clone()),
+    };
+    let muse_cfg = match &config_path {
+        Some(path) => AppConfig::load(path)?.backends.muse,
+        None => MuseConfig::default(),
+    };
+    let dotenv_path = resolve_dotenv_path(
+        config_path.as_deref().unwrap_or(&default_config),
+        dotenv.as_deref(),
+    );
+    let store = StateStore::new(state_dir.unwrap_or_else(|| muse_cfg.state_path()));
+    let sdk_token = muse_cfg.resolve_sdk_token(dotenv_path.as_deref());
+
+    let report = match command {
+        MuseCommands::Status { live } => muse_cli::status(store, &muse_cfg, sdk_token, live).await,
+        MuseCommands::Unpair => {
+            tokio::task::spawn_blocking(move || muse_cli::unpair(&store)).await?
+        }
+        MuseCommands::Ask {
+            text,
+            wav,
+            out,
+            wait,
+        } => {
+            let args = muse_cli::AskArgs {
+                text,
+                wav,
+                out,
+                wait: Duration::from_secs(wait),
+            };
+            match muse_cli::build_service(store, &muse_cfg, sdk_token) {
+                Ok(service) => muse_cli::ask(&service, muse_cfg.chat, &args).await,
+                Err(e) => muse_cli::Report {
+                    stderr: format!("{e}\n"),
+                    code: muse_cli::EXIT_FAILURE,
+                    ..Default::default()
+                },
+            }
+        }
+    };
+    report.print();
+    Ok(ExitCode::from(report.code))
 }

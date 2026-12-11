@@ -5,6 +5,8 @@
 //! generated from that commit and checked byte-for-byte by the unit tests.
 
 pub mod api;
+pub mod ask;
+pub mod cli;
 pub mod connection;
 pub mod envelope;
 pub mod framing;

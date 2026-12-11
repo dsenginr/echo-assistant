@@ -76,6 +76,16 @@ vad_rms_threshold = 450.0
 vad_silence_ms = 900
 max_utterance_sec = 20.0
 
+# Muse link (Meta's Muse Gadget SDK): `dotdot muse status | unpair | ask`.
+# The SDK token (MUSE_SDK_TOKEN) belongs in .env only, never here.
+[backends.muse]
+state_dir = "/var/lib/dotdot/muse"   # identity.json, pairing.json, dot.json (directory mode 700)
+sdk_token_env = "MUSE_SDK_TOKEN"     # name of the variable; the value lives in .env
+display_name = "Echo Dot"
+model_id = "dotdot-echo-dot-2"       # lowercase letters, digits, hyphens; not muse-*/esp-link*
+model_name = "Echo Dot (2nd gen) running dotdot"
+chat = "dedicated"                   # "dedicated" (own chat) | "main"
+
 [satellite]
 device_id = "echo-dot-1"
 # Set this to your Linux bridge host's LAN or Tailscale IP
