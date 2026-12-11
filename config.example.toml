@@ -120,13 +120,17 @@ pipewire_runtime_dir = "/run/pipewire"
 action_button_device_name = "mt6779-keypad"
 action_button_keycode = 583
 enable_action_button = true
-# Optional on-device open-vocabulary wake word ("Hey Dot") via sherpa-onnx
+# Optional on-device wake word ("sherpa" open-vocabulary or "muse" Hey Muse libmuse_wakeword.so)
 enable_wake_word = false
+wake_word_engine = "sherpa"          # "sherpa" | "muse"
 wake_word_model = "/var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
-wake_word_phrase = "hey dot"
+wake_word_phrase = "hey dot"         # sherpa only (set "hey muse" for Muse with sherpa)
 wake_word_threshold = 0.25
 wake_word_score = 1.5
 wake_word_threads = 2
+wake_word_sensitivity = "default"    # "low" | "default" | "high" (muse engine only)
+wake_word_muse_model = ""            # optional external .pte file for muse engine (embedded when empty)
+wake_word_preroll_ms = 1000          # local pre-roll handed to uplink only after a wake detection (0 disables)
 play_earcons = true
 
 [deploy]

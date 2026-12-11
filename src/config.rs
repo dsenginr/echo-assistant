@@ -419,6 +419,54 @@ pub struct BackendsConfig {
     pub muse: MuseConfig,
 }
 
+/// Which on-device wake-word detector engine the satellite runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WakeWordEngine {
+    /// Open-vocabulary sherpa-onnx KWS (`libsherpa-onnx-c-api.so`).
+    #[default]
+    Sherpa,
+    /// Meta's trained "Hey Muse" detector (`libmuse_wakeword.so`).
+    Muse,
+}
+
+impl WakeWordEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sherpa => "sherpa",
+            Self::Muse => "muse",
+        }
+    }
+}
+
+/// Sensitivity setting for Meta's `libmuse_wakeword.so` (`ww_config_t.sensitivity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MuseWakeWordSensitivity {
+    Low,
+    #[default]
+    Default,
+    High,
+}
+
+impl MuseWakeWordSensitivity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Default => "default",
+            Self::High => "high",
+        }
+    }
+
+    pub fn as_c_int(self) -> i32 {
+        match self {
+            Self::Low => 0,
+            Self::Default => 1,
+            Self::High => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SatelliteConfig {
@@ -434,11 +482,19 @@ pub struct SatelliteConfig {
     pub action_button_keycode: u16,
     pub enable_action_button: bool,
     pub enable_wake_word: bool,
+    pub wake_word_engine: WakeWordEngine,
     pub wake_word_model: String,
     pub wake_word_phrase: String,
     pub wake_word_threshold: f32,
     pub wake_word_score: f32,
     pub wake_word_threads: i32,
+    pub wake_word_sensitivity: MuseWakeWordSensitivity,
+    /// Optional external `.pte` model file for `wake_word_engine = "muse"`
+    /// (empty uses the model embedded in `libmuse_wakeword.so`).
+    pub wake_word_muse_model: String,
+    /// Milliseconds of recent `assistant.sock` audio kept locally in RAM and
+    /// handed to the uplink only after a local wake-word detection (`0` disables).
+    pub wake_word_preroll_ms: u32,
     pub play_earcons: bool,
 }
 
@@ -457,6 +513,7 @@ impl Default for SatelliteConfig {
             action_button_keycode: 583,
             enable_action_button: true,
             enable_wake_word: false,
+            wake_word_engine: WakeWordEngine::Sherpa,
             wake_word_model:
                 "/var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
                     .to_string(),
@@ -464,6 +521,9 @@ impl Default for SatelliteConfig {
             wake_word_threshold: 0.25,
             wake_word_score: 1.5,
             wake_word_threads: 2,
+            wake_word_sensitivity: MuseWakeWordSensitivity::Default,
+            wake_word_muse_model: String::new(),
+            wake_word_preroll_ms: 1000,
             play_earcons: true,
         }
     }
@@ -599,6 +659,11 @@ impl AppConfig {
         if !(1..=8).contains(&self.satellite.wake_word_threads) {
             return Err(ConfigError::Validation(
                 "satellite.wake_word_threads must be in 1..=8".into(),
+            ));
+        }
+        if self.satellite.wake_word_preroll_ms > 3000 {
+            return Err(ConfigError::Validation(
+                "satellite.wake_word_preroll_ms must be in 0..=3000".into(),
             ));
         }
         Ok(())
@@ -884,6 +949,28 @@ commands = ["dot.stop", "dot.get_volume"]
             m.resolve_sdk_token(Some(&env_path)).as_deref(),
             Some("mgst_abc")
         );
+    }
+
+    #[test]
+    fn parses_wake_word_engine_and_preroll() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("ww.toml");
+        std::fs::write(
+            &p,
+            "[satellite]\nwake_word_engine = \"muse\"\nwake_word_sensitivity = \"high\"\nwake_word_preroll_ms = 1200\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&p).unwrap();
+        assert_eq!(cfg.satellite.wake_word_engine, WakeWordEngine::Muse);
+        assert_eq!(
+            cfg.satellite.wake_word_sensitivity,
+            MuseWakeWordSensitivity::High
+        );
+        assert_eq!(cfg.satellite.wake_word_preroll_ms, 1200);
+
+        let bad = dir.path().join("ww_bad.toml");
+        std::fs::write(&bad, "[satellite]\nwake_word_preroll_ms = 5000\n").unwrap();
+        assert!(AppConfig::load(&bad).is_err());
     }
 
     #[test]

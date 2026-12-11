@@ -238,6 +238,21 @@ Muse's reach on the Dot is restricted to an explicit allowlist (`[backends.muse]
 
 All commands run on the persistent Muse link whether or not a voice turn is active, so requests from the Muse phone app work too. Pressing the Action button while a timer or alarm is ringing silences the alert immediately without opening the microphone.
 
+## On-device "Hey Muse" wake word (`src/satellite/wakeword.rs`)
+
+Two wake-word engines are supported under `[satellite]`:
+
+1. **`wake_word_engine = "sherpa"`** (default): open-vocabulary `sherpa-onnx` KWS (`libsherpa-onnx-c-api.so`) with `wake_word_phrase = "hey muse"` (or any phrase).
+2. **`wake_word_engine = "muse"`**: Meta's native "Hey Muse" detector (`libmuse_wakeword.so`), dynamically loaded via `libloading` using the SDK's C ABI (`ww_runner_create`, `ww_runner_feed`, `ww_runner_ok`, `ww_runner_reset`, `ww_runner_destroy`).
+   - Searches `$MUSE_WAKEWORD_LIBRARY`, `/var/lib/dotdot/lib/libmuse_wakeword.so`, `/usr/local/lib/libmuse_wakeword.so`, and `/usr/lib/libmuse_wakeword.so`.
+   - `wake_word_sensitivity`: `"low"`, `"default"`, or `"high"`.
+   - `wake_word_muse_model`: optional path to an external `.pte` model (<= 4 MiB regular file); leave empty to use the model embedded in `libmuse_wakeword.so`.
+   - Note: `hey_muse.pte` carries CC-BY training data attributions (`esp32/components/muse_wakeword/models/ATTRIBUTION.md` in the SDK), so `libmuse_wakeword.so` is built separately rather than bundled in this repo's release artifacts.
+
+### Local pre-roll (`wake_word_preroll_ms`)
+
+The wake worker keeps a local RAM ring buffer of the last `wake_word_preroll_ms` milliseconds (default `1000` ms, `0..=3000`) of `assistant.sock` audio so one-breath utterances like *"Hey Muse, what time is it?"* keep their opening words. Privacy invariant: the ring buffer is cleared immediately on mute, active call, or socket disconnect, and is only flushed to the uplink after a verified local wake-word detection transitions the session to `Listening`.
+
 ## Setup
 
 1. Pair the Dot (see **Pairing** below) and verify with `dotdot muse status --live`.
