@@ -410,7 +410,8 @@ wake_word_phrase = "hey muse"       # sherpa only
 | `link_client.py` (connection, requests, streams; no link semantics) | — | `src/muse/connection.rs` | M2 |
 | `link_client.py` | 1,156 | `src/muse/link.rs` | M3 |
 | `muse_api.py`, `server_hosts.py`, `tls.py` | 550 | `src/muse/api.rs` | M3 |
-| `service.py` (minus its local socket) | ~400 of 790 | `src/muse/service.rs` | M3 |
+| `service.py` (minus its local socket) | ~400 of 790 | `src/muse/service.rs` (connect loop), `src/muse/ask.rs` (`send_and_wait`) | M3 |
+| `cli.py` (`info`, `unpair`, `send-user-msg`) | ~150 | `src/muse/cli.rs` | M3 |
 | `identity.py`, `config.py` | 347 | `src/muse/state.rs` | M3 |
 | `muse_turn.py` | 470 | `src/muse/turn.rs` | M3 |
 | `device_guide.py`, `protocols/DEVICE.md` | 49 | `src/muse/commands.rs` | M3, M6 |

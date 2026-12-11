@@ -32,7 +32,9 @@ Planned `src/muse/` layout (see `museplan.md`, Appendix B):
 | `link_client.py` (connection, requests, streams) | `src/muse/connection.rs` | M2 |
 | `link_client.py` | `src/muse/link.rs` | M3 |
 | `muse_api.py`, `server_hosts.py`, `tls.py` | `src/muse/api.rs` | M3 |
-| `service.py` | `src/muse/service.rs` | M3 |
+| `service.py` (`run`, `Backoff`, `_maybe_refresh`) | `src/muse/service.rs` | M3 |
+| `service.py` (`send_and_wait`, `_ReplyReader` use) | `src/muse/ask.rs` | M3 |
+| `cli.py` (`info`, `unpair`, `send-user-msg`) | `src/muse/cli.rs` | M3 |
 | `identity.py`, `config.py` | `src/muse/state.rs` | M3 |
 | `muse_turn.py` | `src/muse/turn.rs` | M3 |
 | `device_guide.py`, `protocols/DEVICE.md` | `src/muse/commands.rs` | M3, M6 |
@@ -87,8 +89,61 @@ Python is `uv run --no-project --with websockets --with cryptography python`; se
 | `link_stop`, `link_unpaired`, `link_no_name`, `link_closed_ws`, `link_closed_reset` | `Stopped` (also when the last handle is dropped), `Unpaired`, a failed name lookup leaves no name, WebSocket close and stream reset are `Closed`; each ends with a reset of the control stream |
 | `link_chat` | `send_chat` and `send_voice` bodies for every combination in the SDK's `test_spoken_turns.py` and `test_link_client.py` (device hint per turn, text item before audio, blank message, modality), headers, a refused and an unacknowledged reply, a 100 KB voice note uploaded in parts |
 | `link_side_chat`, `link_subscribe`, `link_tts` | Side chat lookup 200/404/500 (the unread stream is cancelled); chat events split across chunks with non-event lines dropped, a refused subscription, a 256 KiB event limit that cancels; TTS with and without the 404 fallback, URI-quoted ids, HTTP errors, cancel when the consumer stops |
+| `svc_lifecycle` | The whole service against a fake account API (plain http, the SDK's `fetch_vms` and `device_token/refresh` shapes) and a VM that takes several connections: a 4-hour-old token rotated before the first fetch (a `hatch_refresh:` prefix stripped, the SDK token in the body), `device.guide` and a handler command invoked, the access token then revoked and the WebSocket closed, the 2 s reconnect, a `401` on `fetch_vms` forcing a second rotation, `link.unpaired` removing the owner's state; the account must see exactly that call sequence |
+| `svc_revoked` | A `401` on the refresh token: the owner's state is removed, nothing else (no fetch, no VM connection) is contacted |
+| `svc_ask` | `dotdot muse ask ... --out` through the real CLI code: the dedicated chat is unknown (`404`), the message (voice modality) creates it, the chat is followed, the answer read and its MP3 fetched from `tts-stream` |
 | `auth_401`, `auth_403` | Upgrade refused: distinct auth-rejected and forbidden outcomes |
 | `redirect_same_origin`, `redirect_cross_origin` | A same-origin 302 is followed; a cross-origin one is refused and the bearer never leaves |
+
+## The service (`src/muse/service.rs`)
+
+`Service::run` keeps the Dot linked to Muse. One pass of its loop:
+
+1. Load `pairing.json`. None, or an unusable record (`Pairing::problem`), polls every 30 s.
+2. **Clock gate.** While the clock reads before 2026 (the Dot resets it to 2010 after a power loss), nothing is refreshed or connected; it logs once and polls every 5 s.
+3. Rotate the device tokens when they are 3 h old, with a 300 s cooldown after a failed attempt. Rotation is a compare-and-swap under the owner lock (`StateStore::rotate_tokens`): a pairing changed meanwhile is never overwritten, the loop re-reads it. A transient failure of an age-based refresh keeps using the old token.
+4. `GET /fetch_vms`; a `401` forces a refresh and an immediate retry, a second `401` in a row waits at least 15 s. Choose the VM: the pairing's `preferred_vm_id`, else the default, else the first.
+5. Run a link session on it and act on how it ended:
+
+| Outcome | Next |
+|---|---|
+| `Stopped` | `run` returns |
+| `Unpaired` | the owner's state (`pairing.json`, `dot.json`) is removed unless the device was paired again meanwhile; no delay, the next pass polls as unpaired |
+| `AuthRejected`, `Forbidden` | back off with a 15 s floor that stays until a healthy session |
+| `Closed` after at least 30 s registered | reset the backoff, reconnect after 1 s |
+| `Closed` otherwise, no VM | `min(2 * 2^failures, 60)` s, no jitter |
+
+Every wait ends at once on `StopHandle::stop()`. The invoke slots (4) are shared by all sessions of a service, so a command still running when a session ends keeps its slot. Delays use `tokio::time`, and the wall clock behind the token age and the clock gate is injectable, so the unit tests run on paused time.
+
+**Where dotdot differs from the SDK (decided):**
+
+- A **revoked** refresh token (`401` on a refresh) removes the owner's state and goes straight to the unpaired poll. The SDK sleeps 300 s first when the `401` came from a forced refresh.
+- The **clock gate** is new.
+- Token rotation is one compare-and-swap under the lock, not a re-read followed by a save.
+- Not ported: the crash report, the local message socket and the executor. Until M6 the device registers no commands but `device.guide`.
+- As in the SDK, a session longer than 3 h keeps its token until it ends: tokens are checked at the top of the loop only.
+
+`ask.rs` is the SDK's `send_and_wait`: the chat subscription opens before the message goes, the answer is what follows the message's own `message.user` event (a `ReplyReader` picks it out), a side chat Muse does not know (`404` on the subscription) is created by the message and followed after it, and the wait ends on the first of: the answer is complete, the stream ends, or the deadline (a partial answer is reported as such). It is generic over a `ChatPort` (implemented by `LinkSession`), so it is unit-tested on scripted streams.
+
+## CLI
+
+```
+dotdot muse [--state-dir DIR] [--config FILE] [--dotenv FILE] status [--live]
+dotdot muse unpair
+dotdot muse ask "<text>" [--wav q.wav] [--out reply.mp3] [--wait SECONDS]
+dotdot muse ask --wav q.wav [--out reply.mp3]
+```
+
+The state directory is `--state-dir`, else `[backends.muse] state_dir`, else `/var/lib/dotdot/muse`; `./config.local.toml` is read when it exists, and the SDK token comes from the variable named by `sdk_token_env` (process environment, then `.env`). Nothing prints a token.
+
+- `status` shows the version, state directory, node id, SDK token (length and hash prefix only), whether paired, the account (middle hidden), token age and when it rotates, the preferred VM, and whether the clock is set. `--live` also connects once and reports whether Muse accepted the registration, and the Muse's name.
+- `unpair` removes the pairing and `dot.json` (the identity stays). It does not tell Muse (remove the device in the Muse app too) and does not signal a running service, as in the SDK.
+- `ask` connects once, sends the text (or a WAV voice note of at most 2 MiB, with the text as a caption), waits up to `--wait` seconds (default 60, 1 to 600) and prints the answer. `--out` asks for a voice-modality reply and writes its MP3. The chat is the dedicated one (`dot.json`) unless `chat = "main"`.
+- Exit codes follow the SDK's CLI: `0` answered, `1` not delivered or maybe not delivered (the message says which), `2` usage error, `3` sent but no complete answer (or no audio).
+
+Do not run `status --live` or `ask` while `dotdot run` is linked: Muse knows the device by one node id, so the two links would take turns.
+
+`dotdot muse pair` arrives with M4; until then a pairing made by Meta's tool can be copied into the state directory.
 
 ## Setup
 
