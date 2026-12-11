@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod ask;
+pub mod ble;
 pub mod cli;
 pub mod connection;
 pub mod envelope;
