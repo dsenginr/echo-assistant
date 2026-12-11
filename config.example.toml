@@ -76,7 +76,9 @@ vad_rms_threshold = 450.0
 vad_silence_ms = 900
 max_utterance_sec = 20.0
 
-# Muse link (Meta's Muse Gadget SDK): `dotdot muse status | unpair | ask`.
+# Muse link (Meta's Muse Gadget SDK): `dotdot muse pair | status | unpair | ask`.
+# `dotdot deploy --muse-state DIR` installs a pairing made elsewhere into state_dir (absolute path).
+# state_dir is lost on a Nura reflash (only /var/lib/bluetooth and /etc/wpa_supplicant persist).
 # The SDK token (MUSE_SDK_TOKEN) belongs in .env only, never here.
 [backends.muse]
 state_dir = "/var/lib/dotdot/muse"   # identity.json, pairing.json, dot.json (directory mode 700)

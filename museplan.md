@@ -215,6 +215,7 @@ New module tree `src/muse/` (Appendix B maps each file to its SDK source):
 - Tests: `link_pairing_v5.json` vectors; the setup-command state machine against a fake transport.
 - **Fallback** if the Dot's GATT server won't cooperate: run the same `dotdot muse pair` (x86_64 build) on any Linux machine with Bluetooth, and `dotdot deploy` copies `identity.json` and `pairing.json` to the Dot. The device token isn't tied to the radio.
 - **Gate:** vectors pass and the Muse app pairs with the Dot (or with the fallback machine).
+- **Status:** code complete. `dotdot muse pair [--force] [--window SECS]` (ring animations and earcons, clean Ctrl-C/SIGTERM, waits for a late `hci0`), `dotdot deploy --muse-state DIR` for the fallback, and an end-to-end test over a fake BlueZ. What remains is the gate itself on real hardware (a phone pairing with the Dot, the MTU, the ring); see `docs/MUSE.md`. `/var/lib/dotdot` is not persisted across a Nura reflash, so pair again after one.
 
 ### M5 — Q&A turns in Muse's voice → **First Light** (M; needs M3, M4, H2)
 

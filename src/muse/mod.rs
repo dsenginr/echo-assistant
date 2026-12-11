@@ -13,6 +13,7 @@ pub mod envelope;
 pub mod framing;
 pub mod link;
 pub mod noise;
+pub mod pair;
 pub mod proto;
 pub mod service;
 pub mod state;

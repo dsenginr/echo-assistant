@@ -42,6 +42,7 @@ Planned `src/muse/` layout (see `museplan.md`, Appendix B):
 | `ble_setup.py`, `pair.py`, `network.py` (setup's checks) | `src/muse/ble/setup.rs` | M4 |
 | `ble_framing.py` | `src/muse/ble/framing.rs` | M4 |
 | `ble_server.py` | `src/muse/ble/gatt.rs` | M4 |
+| `cli.py` (`pair`), `pair.py` (the window) | `src/muse/pair.rs` | M4 |
 | ESP32 `muse_chat_session.cpp`, `muse_chat_link.c` | `src/backends/muse.rs` | M5 |
 | `voice_call.py`, `voice_gate.py` | `src/muse/voice_call.rs` | M8 |
 | `wakeword.py` (C API only) | `src/satellite/wakeword.rs` | M7 |
@@ -164,6 +165,7 @@ A real phone and a real BlueZ stack (the M4 gate), a radio with an MTU below 23,
 ## CLI
 
 ```
+dotdot muse [--state-dir DIR] [--config FILE] [--dotenv FILE] pair [--force] [--window SECONDS]
 dotdot muse [--state-dir DIR] [--config FILE] [--dotenv FILE] status [--live]
 dotdot muse unpair
 dotdot muse ask "<text>" [--wav q.wav] [--out reply.mp3] [--wait SECONDS]
@@ -172,14 +174,13 @@ dotdot muse ask --wav q.wav [--out reply.mp3]
 
 The state directory is `--state-dir`, else `[backends.muse] state_dir`, else `/var/lib/dotdot/muse`; `./config.local.toml` is read when it exists, and the SDK token comes from the variable named by `sdk_token_env` (process environment, then `.env`). Nothing prints a token.
 
+- `pair` opens Bluetooth setup (see [Pairing the Dot](#pairing-the-dot)).
 - `status` shows the version, state directory, node id, SDK token (length and hash prefix only), whether paired, the account (middle hidden), token age and when it rotates, the preferred VM, and whether the clock is set. `--live` also connects once and reports whether Muse accepted the registration, and the Muse's name.
 - `unpair` removes the pairing and `dot.json` (the identity stays). It does not tell Muse (remove the device in the Muse app too) and does not signal a running service, as in the SDK.
 - `ask` connects once, sends the text (or a WAV voice note of at most 2 MiB, with the text as a caption), waits up to `--wait` seconds (default 60, 1 to 600) and prints the answer. `--out` asks for a voice-modality reply and writes its MP3. The chat is the dedicated one (`dot.json`) unless `chat = "main"`.
 - Exit codes follow the SDK's CLI: `0` answered, `1` not delivered or maybe not delivered (the message says which), `2` usage error, `3` sent but no complete answer (or no audio).
 
 Do not run `status --live` or `ask` while `dotdot run` is linked: Muse knows the device by one node id, so the two links would take turns.
-
-`dotdot muse pair` arrives with M4; until then a pairing made by Meta's tool can be copied into the state directory.
 
 ## Bluetooth LE peripheral (pairing)
 
@@ -205,11 +206,51 @@ Errors name what to check: bluetoothd not running, adapter powered off, no LE ad
 
 Tests run a fake BlueZ on a private `dbus-daemon`; they are skipped when `dbus-daemon` is not installed. Real radio behaviour (a phone connecting, the negotiated MTU, notifications reaching the app) can only be checked on the Dot.
 
+## Pairing the Dot
+
+```
+dotdot muse pair [--force] [--window SECONDS]
+```
+
+Run it on the Dot, as root (it talks to bluetoothd on the system bus). It makes the device identity if there is none, starts the BLE peripheral and prints the name to look for:
+
+```
+Setup open for 10 minutes. In the Muse app, add a device
+and choose MuseGadgetA1B2C3.
+```
+
+In the Muse app, add a gadget and choose that name. Setup ends when the app finishes (`Paired.`), when the window passes, or on Ctrl-C/SIGTERM (the GATT application and advertisement are removed and the adapter's alias and pairable flag put back). `--window` is 30 to 3600 seconds (default 600, as the SDK). `--force` pairs again over an existing pairing.
+
+The SDK token (`MUSE_SDK_TOKEN` in `.env`, from gadgets.muse.ai) is handed to the app during pairing and only its 12-character hint is kept. Without one the command warns that gadgets without a token will stop pairing; a malformed one is refused (and never printed).
+
+**Exit codes** (the SDK's `pair` command): `0` paired; `1` anything else: already paired (pass `--force` or `dotdot muse unpair` first), invalid SDK token, no Bluetooth (bluetoothd down, adapter off, no LE advertising), window closed without pairing, or interrupted; `2` usage error.
+
+**The service.** `dotdot run` does not need stopping: BLE is not used by the link, and the service polls for a pairing every 30 seconds while none is saved (`UNPAIRED_POLL`), so it links by itself a moment after `Paired.` The command says so. (With `--force` over a pairing the service is already using, restart the service so it takes the new tokens.)
+
+**LED ring and sounds** (on the Dot only; every failure is ignored, and nothing happens when the ring FIFO or `biscuit-earcon` is missing, e.g. on a laptop): the `bt_pairing` earcon and `play act_bt_pairing <window>` while setup is open; on success `act_setup_success` and the `setup_success` earcon; on failure or timeout `act_setup_error` and `setup_error`; `stop act_bt_pairing` always. Ctrl-C only stops the animation. The ring and earcon paths come from `[satellite]` (`ring_control_fifo`, `pipewire_runtime_dir`, `play_earcons`). The Nura earcons and animations are silent no-ops until the owner's extracted assets are in place.
+
+**The adapter.** `hci0` may appear late after boot: the command waits up to 20 s for it, then says what to check.
+
+**MTU.** The Muse app writes packets of up to 160 bytes, so BlueZ must negotiate a large MTU. Set `[GATT] ExchangeMTU = 256` in `/etc/bluetooth/main.conf` and restart bluetoothd. `dotdot satellite check` shows `bluez_exchange_mtu` as `OK` or `WARN`; it never edits the file.
+
+**State survives a reflash? No.** `/var/lib/dotdot` is not persisted across a Nura reflash (only `/var/lib/bluetooth` and `/etc/wpa_supplicant` are), so the identity and pairing are lost with it: pair again after a reflash. The storage location is deliberately not changed.
+
+### Fallback: pair on another Linux machine
+
+If Bluetooth on the Dot misbehaves, pair on any Linux machine with BlueZ (for example an x86_64 laptop; it has no ring, so nothing lights up) and copy the result:
+
+```
+dotdot muse pair --state-dir ./muse-state          # on the laptop, then add the gadget in the app
+dotdot deploy --muse-state ./muse-state            # on the host with the deploy config
+```
+
+`deploy --muse-state DIR` adds steps to the normal deployment: it checks `DIR/identity.json` and `DIR/pairing.json` locally, creates `[backends.muse] state_dir` (default `/var/lib/dotdot/muse`) on the Dot with mode 0700 and installs both files with mode 0600, owned by root, before the service restarts. Contents travel on stdin and are never printed (the dry-run plan shows `<REDACTED>`). `dot.json` is never copied. Both files must come from the same pairing: the BLE name and node id come from `identity.json`, and the tokens are for the node id they were made under; a mismatch is refused. It replaces any pairing already on the Dot. The state directory must be an absolute path.
+
+### Tests
+
+`ble/e2e.rs` runs the real `pair` flow, `GattServer` and `SetupController` against a fake BlueZ on a private `dbus-daemon`, with a phone-side client writing the RX characteristic and reading TX notifications, through hello, the encrypted `pairing_client_finished`, `provision_v2` and `auth_ok`; it checks the saved pairing, the VM lookup, the indicator calls and that BlueZ is left as found. Skipped with a message when `dbus-daemon` is missing. Only a real phone and radio verify: advertising reaching the app, the negotiated MTU, notification pacing on the real stack, the ring and earcons.
+
 ## Setup
-
-TODO
-
-## Pairing
 
 TODO
 

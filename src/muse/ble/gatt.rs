@@ -94,12 +94,12 @@ const BLUEZ: &str = "org.bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const GATT_MANAGER_IFACE: &str = "org.bluez.GattManager1";
 const LE_ADV_MANAGER_IFACE: &str = "org.bluez.LEAdvertisingManager1";
-const DEVICE_IFACE: &str = "org.bluez.Device1";
-const GATT_CHRC_IFACE: &str = "org.bluez.GattCharacteristic1";
+pub(crate) const DEVICE_IFACE: &str = "org.bluez.Device1";
+pub(crate) const GATT_CHRC_IFACE: &str = "org.bluez.GattCharacteristic1";
 
 const SERVICE_PATH: &str = "/org/musegadget/app0/service0";
-const RX_PATH: &str = "/org/musegadget/app0/service0/char0";
-const TX_PATH: &str = "/org/musegadget/app0/service0/char1";
+pub(crate) const RX_PATH: &str = "/org/musegadget/app0/service0/char0";
+pub(crate) const TX_PATH: &str = "/org/musegadget/app0/service0/char1";
 
 /// State shared between the D-Bus objects, the tasks and the handle.
 struct Shared {
@@ -787,7 +787,7 @@ async fn notify_task(
 // -- Tests -----------------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
@@ -795,11 +795,11 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(5);
     const ADAPTER_PATH: &str = "/org/bluez/hci0";
-    const DEVICE_PATH: &str = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+    pub(crate) const DEVICE_PATH: &str = "/org/bluez/hci0/dev_11_22_33_44_55_66";
 
-    struct Bus {
+    pub(crate) struct Bus {
         child: Child,
-        address: String,
+        pub(crate) address: String,
     }
 
     impl Drop for Bus {
@@ -809,7 +809,7 @@ mod tests {
         }
     }
 
-    fn start_bus() -> Option<Bus> {
+    pub(crate) fn start_bus() -> Option<Bus> {
         let mut child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address"])
             .stdout(Stdio::piped())
@@ -828,7 +828,7 @@ mod tests {
         Some(Bus { child, address })
     }
 
-    async fn connect(bus: &Bus) -> Connection {
+    pub(crate) async fn connect(bus: &Bus) -> Connection {
         zbus::connection::Builder::address(bus.address.as_str())
             .unwrap()
             .build()
@@ -838,19 +838,19 @@ mod tests {
 
     /// Everything the fake BlueZ saw.
     #[derive(Default)]
-    struct Seen {
-        calls: Vec<String>,
-        alias: String,
-        pairable: bool,
-        powered: bool,
-        adv_props: Vec<HashMap<String, OwnedValue>>,
+    pub(crate) struct Seen {
+        pub(crate) calls: Vec<String>,
+        pub(crate) alias: String,
+        pub(crate) pairable: bool,
+        pub(crate) powered: bool,
+        pub(crate) adv_props: Vec<HashMap<String, OwnedValue>>,
     }
 
     #[derive(Clone)]
-    struct Fake {
-        seen: Arc<Mutex<Seen>>,
-        notify: Arc<tokio::sync::Notify>,
-        fail_adv: bool,
+    pub(crate) struct Fake {
+        pub(crate) seen: Arc<Mutex<Seen>>,
+        pub(crate) notify: Arc<tokio::sync::Notify>,
+        pub(crate) fail_adv: bool,
     }
 
     struct FakeAdapter(Fake);
@@ -1025,7 +1025,7 @@ mod tests {
         })
     }
 
-    async fn serve_fake(conn: &Connection, fake: &Fake) {
+    pub(crate) async fn serve_fake(conn: &Connection, fake: &Fake) {
         let s = conn.object_server();
         s.at("/", fdo::ObjectManager).await.unwrap();
         s.at(ADAPTER_PATH, FakeAdapter(fake.clone())).await.unwrap();
@@ -1072,7 +1072,7 @@ mod tests {
             .unwrap();
     }
 
-    fn options(mtu: Option<u16>, device: bool) -> HashMap<&'static str, Value<'static>> {
+    pub(crate) fn options(mtu: Option<u16>, device: bool) -> HashMap<&'static str, Value<'static>> {
         let mut o = HashMap::new();
         if let Some(m) = mtu {
             o.insert("mtu", Value::from(m));

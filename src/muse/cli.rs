@@ -47,7 +47,7 @@ pub struct Report {
 }
 
 impl Report {
-    fn failure(stderr: impl Into<String>) -> Self {
+    pub(crate) fn failure(stderr: impl Into<String>) -> Self {
         Self {
             stdout: String::new(),
             stderr: ensure_newline(stderr.into()),

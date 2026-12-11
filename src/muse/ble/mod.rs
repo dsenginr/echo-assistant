@@ -11,6 +11,8 @@
 use std::time::Duration;
 
 pub mod crypto;
+#[cfg(test)]
+mod e2e;
 pub mod framing;
 pub mod gatt;
 pub mod setup;
