@@ -415,10 +415,10 @@ wake_word_phrase = "hey muse"       # sherpa only
 | `identity.py`, `config.py` | 347 | `src/muse/state.rs` | M3 |
 | `muse_turn.py` | 470 | `src/muse/turn.rs` | M3 |
 | `device_guide.py`, `protocols/DEVICE.md` | 49 | `src/muse/commands.rs` | M3, M6 |
-| `pairing.py` | 490 | `src/muse/pairing/crypto.rs` | M4 |
-| `ble_setup.py`, `pair.py` | 541 | `src/muse/pairing/setup.rs` | M4 |
-| `ble_framing.py` | 83 | `src/muse/pairing/framing.rs` | M4 |
-| `ble_server.py` | 348 | `src/muse/pairing/gatt.rs` (`bluer`) | M4 |
+| `pairing.py` | 490 | `src/muse/ble/crypto.rs` (`p256`, `hkdf`; done) | M4 |
+| `ble_setup.py`, `pair.py`, `network.py` (setup's connectivity checks only) | 541 | `src/muse/ble/setup.rs` (done) | M4 |
+| `ble_framing.py` | 83 | `src/muse/ble/framing.rs` (done) | M4 |
+| `ble_server.py` | 348 | `src/muse/ble/gatt.rs` (`bluer`) | M4 |
 | ESP32 `muse_chat_session.cpp` (per-message TTS queue), `muse_chat_link.c` (voice note) | reference | `src/backends/muse.rs` | M5 |
 | `voice_call.py`, `voice_gate.py` | 1,155 | `src/muse/voice_call.rs` | M8 |
 | `wakeword.py` (C API only) | 271 | `src/satellite/wakeword.rs` (`muse` engine) | M7 |

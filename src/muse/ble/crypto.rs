@@ -1069,6 +1069,37 @@ pub(crate) mod mobile {
         }
     }
 
+    pub const VECTORS_JSON: &str = include_str!("../../../tests/vectors/muse/link_pairing_v5.json");
+
+    pub fn vectors() -> Vec<Value> {
+        serde_json::from_str::<Value>(VECTORS_JSON).unwrap()["vectors"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    pub fn vector(name: &str) -> Value {
+        vectors().into_iter().find(|v| v["name"] == name).unwrap()
+    }
+
+    pub fn s(v: &Value, key: &str) -> String {
+        v[key].as_str().unwrap().to_string()
+    }
+
+    pub fn unb64(text: &str) -> Vec<u8> {
+        b64url_decode(text, 1 << 20).unwrap()
+    }
+
+    pub fn sources_for(v: &Value, clock: &FakeClock) -> Sources {
+        let scalar = unhex(&s(v, "device_private_scalar_hex"));
+        let nonce = unb64(&s(v, "device_nonce"));
+        Sources {
+            clock: clock.source(),
+            generate_key: Box::new(move || SecretKey::from_slice(&scalar).unwrap()),
+            random_bytes: Box::new(move |buf| buf.copy_from_slice(&nonce)),
+        }
+    }
+
     pub fn unhex(hex: &str) -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
@@ -1083,43 +1114,15 @@ pub(crate) mod mobile {
 
 #[cfg(test)]
 mod tests {
-    use super::mobile::{FakeClock, MobileClient, hex, unhex};
+    use super::mobile::{
+        FakeClock, MobileClient, VECTORS_JSON, hex, s, sources_for, unb64, unhex, vector, vectors,
+    };
     use super::*;
     use serde_json::json;
-    const VECTORS_JSON: &str = include_str!("../../../tests/vectors/muse/link_pairing_v5.json");
     const GENERATED_JSON: &str = include_str!("../../../tests/vectors/muse/pairing_v1.json");
-
-    fn vectors() -> Vec<Value> {
-        serde_json::from_str::<Value>(VECTORS_JSON).unwrap()["vectors"]
-            .as_array()
-            .unwrap()
-            .clone()
-    }
-
-    fn vector(name: &str) -> Value {
-        vectors().into_iter().find(|v| v["name"] == name).unwrap()
-    }
 
     fn generated() -> Value {
         serde_json::from_str(GENERATED_JSON).unwrap()
-    }
-
-    fn s(v: &Value, key: &str) -> String {
-        v[key].as_str().unwrap().to_string()
-    }
-
-    fn unb64(text: &str) -> Vec<u8> {
-        b64url_decode(text, 1 << 20).unwrap()
-    }
-
-    fn sources_for(v: &Value, clock: &FakeClock) -> Sources {
-        let scalar = unhex(&s(v, "device_private_scalar_hex"));
-        let nonce = unb64(&s(v, "device_nonce"));
-        Sources {
-            clock: clock.source(),
-            generate_key: Box::new(move || SecretKey::from_slice(&scalar).unwrap()),
-            random_bytes: Box::new(move |buf| buf.copy_from_slice(&nonce)),
-        }
     }
 
     fn device_for(v: &Value, clock: &FakeClock, token: Option<&str>) -> PairingSession {
