@@ -33,7 +33,7 @@ const REQUIRED_CHECKS: &[&str] = &[
 
 /// Report whether BlueZ's `[GATT] ExchangeMTU` is at least 256, which native
 /// Muse pairing needs. A warning, never a failure, and the file is only read.
-fn check_exchange_mtu(path: &Path) -> (&'static str, String) {
+pub fn check_exchange_mtu(path: &Path) -> (&'static str, String) {
     const FIX: &str = "set `ExchangeMTU = 256` under [GATT] in /etc/bluetooth/main.conf and restart bluetoothd (only needed for `dotdot muse pair`)";
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,

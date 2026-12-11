@@ -4,7 +4,7 @@ This document covers the planned `muse` voice backend: running Meta's Muse on th
 
 ## What it is
 
-The Muse backend runs entirely on the Dot (`dotdot run`, one process). It speaks to Muse over the Muse Gadget protocol: a persistent, authenticated link to the user's Muse, a voice-note turn for each utterance (VAD, then WAV, then one text reply), and the backend's own text-to-speech for the answer. Muse does not speak gadget replies itself, so the voice you hear is the voice configured for dotdot, not a Muse-hosted voice.
+The Muse backend runs entirely on the Dot (`dotdot run`, one process). It speaks to Muse over the Muse Gadget protocol: a persistent, authenticated link to the user's Muse, a voice-note turn for each utterance (VAD, then WAV with `output_modality: "voice"`), and Muse's own spoken MP3 reply fetched from `/api/voice/tts-stream`.
 
 The microphone stays closed unless a local trigger (Action button or on-device wake word) opened it. Muse commands cannot open the microphone or change mute.
 
@@ -165,6 +165,7 @@ A real phone and a real BlueZ stack (the M4 gate), a radio with an MTU below 23,
 
 ```
 dotdot muse [--state-dir DIR] [--config FILE] [--dotenv FILE] status [--live]
+dotdot muse pair [--force] [--timeout SECONDS]
 dotdot muse unpair
 dotdot muse ask "<text>" [--wav q.wav] [--out reply.mp3] [--wait SECONDS]
 dotdot muse ask --wav q.wav [--out reply.mp3]
@@ -173,13 +174,12 @@ dotdot muse ask --wav q.wav [--out reply.mp3]
 The state directory is `--state-dir`, else `[backends.muse] state_dir`, else `/var/lib/dotdot/muse`; `./config.local.toml` is read when it exists, and the SDK token comes from the variable named by `sdk_token_env` (process environment, then `.env`). Nothing prints a token.
 
 - `status` shows the version, state directory, node id, SDK token (length and hash prefix only), whether paired, the account (middle hidden), token age and when it rotates, the preferred VM, and whether the clock is set. `--live` also connects once and reports whether Muse accepted the registration, and the Muse's name.
+- `pair` opens a Bluetooth LE setup window (default 10 minutes; `--timeout` accepts 1 to 3600 s), prints the BLE name (`MuseGadget` + 6 hex digits), plays the thinking animation on Nura's LED ring, and saves `pairing.json` once the Muse app finishes provisioning. Pass `--force` to re-pair over an existing pairing. Press Ctrl-C to cancel cleanly and restore the Bluetooth adapter.
 - `unpair` removes the pairing and `dot.json` (the identity stays). It does not tell Muse (remove the device in the Muse app too) and does not signal a running service, as in the SDK.
 - `ask` connects once, sends the text (or a WAV voice note of at most 2 MiB, with the text as a caption), waits up to `--wait` seconds (default 60, 1 to 600) and prints the answer. `--out` asks for a voice-modality reply and writes its MP3. The chat is the dedicated one (`dot.json`) unless `chat = "main"`.
 - Exit codes follow the SDK's CLI: `0` answered, `1` not delivered or maybe not delivered (the message says which), `2` usage error, `3` sent but no complete answer (or no audio).
 
 Do not run `status --live` or `ask` while `dotdot run` is linked: Muse knows the device by one node id, so the two links would take turns.
-
-`dotdot muse pair` arrives with M4; until then a pairing made by Meta's tool can be copied into the state directory.
 
 ## Bluetooth LE peripheral (pairing)
 
@@ -194,7 +194,7 @@ Do not run `status --live` or `ask` while `dotdot run` is linked: Muse knows the
 | Paths | app `/org/musegadget/app0`, advertisement `/org/musegadget/advertisement0` |
 | Notify pacing | 50 ms between packets; the packet size comes from the negotiated MTU (`mtu - 3`, at most 160) |
 
-While the window is open the adapter is powered on, its alias is the BLE name and pairing is off; alias and pairable are put back when it closes. The MTU is 23 until the first write reports one.
+While the window is open the adapter is powered on, its alias is the BLE name and pairing is off; alias and pairable are put back when it closes. The MTU is assumed to be 163 (full 160-byte packets, as in the SDK) until the first write reports one.
 
 BlueZ needs:
 
@@ -211,7 +211,24 @@ TODO
 
 ## Pairing
 
-TODO
+1. In the Muse app on your phone, enable **Settings > Devices > Developer mode > Allow community devices**.
+2. Create an SDK token (`mgst_…`) at <https://gadgets.muse.ai> and place `MUSE_SDK_TOKEN=mgst_…` in `.env` (mode `0600`).
+3. Ensure BlueZ is running and `/etc/bluetooth/main.conf` contains `ExchangeMTU = 256` under `[GATT]` (`dotdot satellite check` verifies this as `bluez_exchange_mtu`). Restart `bluetoothd` if you changed the file.
+4. On the Dot, run:
+   ```
+   dotdot muse pair
+   ```
+   Wait for the advertised `MuseGadgetXXXXXX` name, add that device in the Muse app, and confirm when prompted. Verify afterwards with `dotdot muse status --live`.
+
+### Fallback: pairing on another Linux host
+
+If the Dot's Bluetooth controller cannot serve the GATT peripheral, run the same command on any Linux machine with Bluetooth (the device token is not tied to the radio):
+
+```
+dotdot muse --state-dir ./muse-state --dotenv .env pair
+```
+
+Then set `muse_state_dir = "./muse-state"` under `[deploy]` in `config.local.toml` and run `dotdot deploy`. `dotdot deploy` streams `identity.json` and `pairing.json` over SSH stdin into `[backends.muse] state_dir` (directory mode `0700`, files `0600`, redacted from logs and `--dry-run`). Remove `muse_state_dir` once the Dot is paired so later deploys do not overwrite rotated tokens.
 
 ## Troubleshooting
 

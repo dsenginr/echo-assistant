@@ -2,7 +2,7 @@
 
 **Repo:** `dsenginr/echo-assistant` (fork of `buddyh/dotdot` v0.1.1)
 **Revised:** 2026-12-11. Replaces Muse's first draft (still in git history at commit `d7f67ca`).
-**Status:** Plan only. No code written yet. The Dot is stock (still running Alexa).
+**Status:** M1–M4 software complete (M4 live phone pairing gate pending hardware); M5–M9 and H1–H2 remain. The Dot is stock (still running Alexa).
 **Goal:** Say "Hey Muse" (or press the Action button) to a 2nd-gen Echo Dot, and your own Muse answers in its own voice from the Dot's speaker. No Alexa, no Amazon cloud, no OpenAI, and no extra computer that has to stay on.
 
 **Pinned sources (re-check before each milestone):**
@@ -411,7 +411,7 @@ wake_word_phrase = "hey muse"       # sherpa only
 | `link_client.py` | 1,156 | `src/muse/link.rs` | M3 |
 | `muse_api.py`, `server_hosts.py`, `tls.py` | 550 | `src/muse/api.rs` | M3 |
 | `service.py` (minus its local socket) | ~400 of 790 | `src/muse/service.rs` (connect loop), `src/muse/ask.rs` (`send_and_wait`) | M3 |
-| `cli.py` (`info`, `unpair`, `send-user-msg`) | ~150 | `src/muse/cli.rs` | M3 |
+| `cli.py` (`info`, `pair`, `unpair`, `send-user-msg`) | ~150 | `src/muse/cli.rs` (done) | M3, M4 |
 | `identity.py`, `config.py` | 347 | `src/muse/state.rs` | M3 |
 | `muse_turn.py` | 470 | `src/muse/turn.rs` | M3 |
 | `device_guide.py`, `protocols/DEVICE.md` | 49 | `src/muse/commands.rs` | M3, M6 |

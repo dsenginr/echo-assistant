@@ -1,10 +1,10 @@
 // Ported from Meta's Muse Gadget SDK (facebookincubator/muse-gadget-sdk,
-// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): the `info`, `unpair` and
-// `send-user-msg` commands of linux/src/musegadget/cli.py.
+// commit 32258a9ad96e25523be1d6b36817df13ce5606a6): the `info`, `pair`,
+// `unpair` and `send-user-msg` commands of linux/src/musegadget/cli.py.
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Licensed under the Apache License, Version 2.0. See NOTICE.
 
-//! `dotdot muse status | unpair | ask`.
+//! `dotdot muse status | pair | unpair | ask`.
 //!
 //! Each command returns a [`Report`] (text for stdout and stderr, and an exit
 //! code), so what the command says is testable without capturing a process.
@@ -15,7 +15,7 @@
 //! Nothing here prints a token. `status` shows the SDK token only as its
 //! length and a hash prefix, and the account name with its middle hidden.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,10 +23,21 @@ use serde_json::Value;
 
 use super::api::{TOKEN_REFRESH_AGE, clock_is_sane};
 use super::ask::{Answer, AskError, Outgoing, fetch_tts, send_and_wait};
+use super::ble::BleEvent;
+use super::ble::gatt::GattServer;
+use super::ble::setup::{
+    PairOutcome, Preflight, SetupConfig, SetupController, SetupWindow, SystemNetwork, preflight,
+    run_window,
+};
 use super::link::{CommandHandler, MAX_VOICE_BYTES};
-use super::service::{HttpAccount, LinkServe, MuseService, NoCommands, Service, ServiceConfig};
-use super::state::{Identity, Pairing, StateStore, sdk_token_fingerprint};
+use super::service::{
+    Account, HttpAccount, LinkServe, MuseService, NoCommands, Service, ServiceConfig,
+};
+use super::state::{Identity, PAIRING_FILE, Pairing, StateStore, sdk_token_fingerprint};
 use crate::config::{MuseChat, MuseConfig};
+use crate::protocol::SessionState;
+use crate::satellite::hardware::RingController;
+use crate::satellite::{BLUEZ_MAIN_CONF, check_exchange_mtu};
 
 /// Success.
 pub const EXIT_OK: u8 = 0;
@@ -329,6 +340,244 @@ pub async fn live_line<H: CommandHandler>(service: &MuseService<H>) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// pair
+// ---------------------------------------------------------------------------
+
+/// What `dotdot muse pair` was asked.
+#[derive(Debug, Clone)]
+pub struct PairArgs {
+    /// Pair again even if a saved pairing already exists.
+    pub force: bool,
+    /// How long the Bluetooth LE setup window stays open.
+    pub timeout: Duration,
+    /// Nura LED ring FIFO path (silently ignored on hosts without it).
+    pub ring_control_fifo: PathBuf,
+}
+
+/// Instructions printed as soon as Bluetooth LE advertising starts.
+pub fn render_pair_banner(window: &SetupWindow) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Advertising over Bluetooth LE as {} for {}.\n",
+        window.ble_name,
+        human_age(window.timeout)
+    ));
+    out.push_str(
+        "In the Muse app, enable Settings > Devices > Developer mode > Allow community devices,\n\
+         then add a device and select the name above.\n",
+    );
+    if !window.has_sdk_token {
+        out.push_str(
+            "Warning: no SDK token is configured (MUSE_SDK_TOKEN); gadgets without one may be\n\
+             rejected. Create one at https://gadgets.muse.ai and place it in .env.\n",
+        );
+    }
+    out.push_str("Press Ctrl-C to cancel.\n");
+    out
+}
+
+/// Final user-facing report for a pairing outcome.
+pub fn pair_outcome_report(outcome: PairOutcome, ble_name: Option<&str>) -> Report {
+    match outcome {
+        PairOutcome::Paired => Report {
+            stdout: match ble_name {
+                Some(name) => format!(
+                    "Paired as {name}. Run `dotdot muse status` to inspect the saved pairing.\n"
+                ),
+                None => "Paired. Run `dotdot muse status` to inspect the saved pairing.\n".into(),
+            },
+            stderr: String::new(),
+            code: EXIT_OK,
+        },
+        PairOutcome::AlreadyPaired => Report::failure(
+            "Already paired. Pass --force to pair again, or run `dotdot muse unpair` first.",
+        ),
+        PairOutcome::InvalidSdkToken => Report::failure(
+            "Invalid SDK token: expected a well-formed `mgst_...` token from https://gadgets.muse.ai.",
+        ),
+        PairOutcome::WindowClosed => {
+            Report::failure("Pairing window closed without completing pairing.")
+        }
+    }
+}
+
+/// RAII guard that starts the pairing animation on Nura's LED ring and clears
+/// it on drop, even on timeout, cancellation or error.
+struct RingGuard {
+    ring: RingController,
+}
+
+impl RingGuard {
+    fn start(fifo_path: &Path) -> Self {
+        let ring = RingController::new(fifo_path);
+        if let Err(err) = ring.set_state(SessionState::Connecting) {
+            tracing::debug!(error = %err, "Could not start pairing ring animation");
+        }
+        Self { ring }
+    }
+}
+
+impl Drop for RingGuard {
+    fn drop(&mut self) {
+        if let Err(err) = self.ring.clear() {
+            tracing::debug!(error = %err, "Could not clear pairing ring animation");
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
+}
+
+/// Drive an open pairing window until pairing finishes, times out, or `cancel`
+/// resolves, forwarding advertisement paired-flag transitions to `on_paired`.
+async fn drive_pair_window<A, F, Fut, C>(
+    controller: &Arc<SetupController<A>>,
+    events: tokio::sync::mpsc::Receiver<BleEvent>,
+    mut on_paired: F,
+    cancel: C,
+) -> Option<PairOutcome>
+where
+    A: Account + 'static,
+    F: FnMut(bool) -> Fut,
+    Fut: Future<Output = ()>,
+    C: Future<Output = ()>,
+{
+    let mut paired_rx = controller.paired();
+    let mut paired_open = true;
+    let window_fut = run_window(controller, events);
+    tokio::pin!(window_fut);
+    tokio::pin!(cancel);
+
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut window_fut => return Some(outcome),
+            _ = &mut cancel => return None,
+            changed = paired_rx.changed(), if paired_open => {
+                if changed.is_ok() {
+                    let is_paired = *paired_rx.borrow_and_update();
+                    on_paired(is_paired).await;
+                } else {
+                    paired_open = false;
+                }
+            }
+        }
+    }
+}
+
+/// `dotdot muse pair`: advertise over Bluetooth LE and run the Muse pairing v5
+/// setup flow until the phone completes provisioning, the window expires, or
+/// the user cancels with Ctrl-C.
+pub async fn pair(store: StateStore, sdk_token: Option<String>, args: &PairArgs) -> Report {
+    let blocking_store = store.clone();
+    let token_for_preflight = sdk_token.clone();
+    let force = args.force;
+    let preflight_res = tokio::task::spawn_blocking(move || {
+        let already_paired = blocking_store
+            .load_json(PAIRING_FILE)?
+            .is_some_and(|m| !m.is_empty());
+        let pre = preflight(&blocking_store, token_for_preflight.as_deref(), force)?;
+        Ok::<_, super::state::StateError>((pre, already_paired))
+    })
+    .await
+    .expect("preflight does not panic");
+
+    let (identity, already_paired) = match preflight_res {
+        Err(e) => return Report::failure(format!("Could not read the Muse state: {e}")),
+        Ok((Preflight::Blocked(outcome), _)) => return pair_outcome_report(outcome, None),
+        Ok((Preflight::Ready(identity), already_paired)) => (identity, already_paired),
+    };
+
+    let api = match super::api::ApiClient::new() {
+        Ok(client) => client,
+        Err(e) => return Report::failure(format!("Could not initialize the Muse API client: {e}")),
+    };
+
+    let (mtu_status, mtu_detail) = check_exchange_mtu(Path::new(BLUEZ_MAIN_CONF));
+    if mtu_status != "OK" {
+        eprintln!("Warning: {mtu_detail}");
+    }
+    if !clock_is_sane(SystemTime::now()) {
+        eprintln!(
+            "Warning: the system clock is before 2026; token verification over HTTPS may fail until NTP syncs."
+        );
+    }
+
+    let ble_name = identity.ble_name();
+    let conn = match zbus::Connection::system().await {
+        Ok(c) => c,
+        Err(e) => {
+            return Report::failure(format!(
+                "Could not connect to the system D-Bus (is dbus running?): {e}"
+            ));
+        }
+    };
+    let (server, events) = match GattServer::start(conn, &ble_name, already_paired).await {
+        Ok(started) => started,
+        Err(e) => return Report::failure(format!("Could not start Bluetooth LE pairing: {e}")),
+    };
+
+    let mut setup_cfg = SetupConfig::new(store, identity, env!("CARGO_PKG_VERSION"));
+    setup_cfg.sdk_token = sdk_token;
+    setup_cfg.window = args.timeout;
+    setup_cfg.paired = already_paired;
+    let controller = SetupController::new(
+        setup_cfg,
+        Arc::new(HttpAccount::new(api)),
+        Arc::new(SystemNetwork::default()),
+        Arc::new(server.handle()),
+    );
+
+    let window = controller.window();
+    print!("{}", render_pair_banner(&window));
+    let ring = RingGuard::start(&args.ring_control_fifo);
+
+    let server_ref = &server;
+    let outcome = drive_pair_window(
+        &controller,
+        events,
+        |is_paired| async move {
+            if let Err(err) = server_ref.set_paired(is_paired).await {
+                tracing::warn!("could not update advertisement paired flag: {err}");
+            }
+        },
+        shutdown_signal(),
+    )
+    .await;
+
+    if outcome.is_none() {
+        controller.pairing().reset();
+    }
+    drop(controller);
+    server.stop().await;
+    drop(ring);
+
+    match outcome {
+        Some(outcome) => pair_outcome_report(outcome, Some(&window.ble_name)),
+        None => Report::failure("Pairing cancelled."),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // unpair
 // ---------------------------------------------------------------------------
 
@@ -410,7 +659,7 @@ pub fn answer_report(result: &Result<Answer, AskError>) -> Report {
     }
 }
 
-fn read_wav(path: &std::path::Path) -> Result<Vec<u8>, String> {
+fn read_wav(path: &Path) -> Result<Vec<u8>, String> {
     let meta =
         std::fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     if !meta.is_file() {
@@ -736,5 +985,169 @@ mod tests {
                 .unwrap_err()
                 .contains("not a regular file")
         );
+    }
+
+    #[test]
+    fn pair_banner_shows_ble_name_timeout_and_missing_token_warning() {
+        let with_token = SetupWindow {
+            ble_name: "MuseGadgetabcdef".into(),
+            timeout: Duration::from_secs(600),
+            has_sdk_token: true,
+        };
+        let text = render_pair_banner(&with_token);
+        assert!(text.contains("MuseGadgetabcdef"), "{text}");
+        assert!(text.contains("10m"), "{text}");
+        assert!(!text.contains("Warning: no SDK token"), "{text}");
+
+        let without_token = SetupWindow {
+            has_sdk_token: false,
+            ..with_token
+        };
+        let warn_text = render_pair_banner(&without_token);
+        assert!(warn_text.contains("Warning: no SDK token"), "{warn_text}");
+    }
+
+    #[test]
+    fn pair_outcomes_map_to_reports_and_exit_codes() {
+        let paired = pair_outcome_report(PairOutcome::Paired, Some("MuseGadgetabcdef"));
+        assert_eq!(paired.code, EXIT_OK);
+        assert!(paired.stdout.contains("MuseGadgetabcdef"));
+        assert!(paired.stderr.is_empty());
+
+        let already = pair_outcome_report(PairOutcome::AlreadyPaired, None);
+        assert_eq!(already.code, EXIT_FAILURE);
+        assert!(already.stderr.contains("--force"));
+
+        let bad_token = pair_outcome_report(PairOutcome::InvalidSdkToken, None);
+        assert_eq!(bad_token.code, EXIT_FAILURE);
+        assert!(bad_token.stderr.contains("mgst_"));
+
+        let closed = pair_outcome_report(PairOutcome::WindowClosed, Some("MuseGadgetabcdef"));
+        assert_eq!(closed.code, EXIT_FAILURE);
+        assert!(closed.stderr.contains("closed"));
+    }
+
+    #[tokio::test]
+    async fn pair_preflight_blocks_when_already_paired_or_token_invalid() {
+        let (_d, store) = store();
+        let args = PairArgs {
+            force: false,
+            timeout: Duration::from_secs(60),
+            ring_control_fifo: store.dir().join("missing-ring"),
+        };
+
+        let bad = pair(store.clone(), Some("not-a-valid-token".into()), &args).await;
+        assert_eq!(bad.code, EXIT_FAILURE);
+        assert!(bad.stderr.contains("Invalid SDK token"), "{}", bad.stderr);
+
+        paired(&store, 10);
+        let already = pair(store, None, &args).await;
+        assert_eq!(already.code, EXIT_FAILURE);
+        assert!(already.stderr.contains("--force"), "{}", already.stderr);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drive_pair_window_cancels_cleanly_and_times_out() {
+        use crate::muse::api::{DeviceTokens, Vm};
+        use crate::muse::ble::BleTransport;
+        use crate::muse::ble::setup::{BoxFuture, Network, WifiEntry};
+
+        struct DummyAccount;
+        impl Account for DummyAccount {
+            async fn fetch_vms(&self, _access_token: &str, _root: &str) -> (Vec<Vm>, Option<u16>) {
+                (vec![], Some(500))
+            }
+
+            async fn refresh_device_token(
+                &self,
+                _refresh_token: &str,
+                _device_id: &str,
+                _root: &str,
+                _sdk_token: Option<&str>,
+            ) -> (Option<DeviceTokens>, Option<u16>) {
+                (None, Some(500))
+            }
+        }
+
+        struct DummyNetwork;
+        impl Network for DummyNetwork {
+            fn is_online(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { true })
+            }
+            fn current_connection(&self) -> BoxFuture<'_, WifiEntry> {
+                Box::pin(async { WifiEntry::current(Some("TestNet".into())) })
+            }
+        }
+
+        struct DummyTransport;
+        impl BleTransport for DummyTransport {
+            fn send_packets(&self, _packets: Vec<Vec<u8>>) {}
+            fn mtu(&self) -> u16 {
+                163
+            }
+            fn disconnect(&self, _delay: Duration) {}
+        }
+
+        let (_d, store) = store();
+        let identity = store.identity().unwrap();
+        let mut cfg = SetupConfig::new(store, identity, "0.1.1");
+        cfg.window = Duration::from_secs(5);
+        let controller = SetupController::new(
+            cfg,
+            Arc::new(DummyAccount),
+            Arc::new(DummyNetwork),
+            Arc::new(DummyTransport),
+        );
+
+        // Cancellation returns None before the timeout expires.
+        let (_tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let cancelled = drive_pair_window(
+            &controller,
+            rx1,
+            |_| async {},
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            },
+        )
+        .await;
+        assert_eq!(cancelled, None);
+
+        // Letting the window expire returns Some(PairOutcome::WindowClosed).
+        let (_tx2, rx2) = tokio::sync::mpsc::channel(4);
+        let timed_out =
+            drive_pair_window(&controller, rx2, |_| async {}, std::future::pending()).await;
+        assert_eq!(timed_out, Some(PairOutcome::WindowClosed));
+    }
+
+    #[test]
+    fn ring_guard_starts_and_clears_animation_on_fifo() {
+        use std::ffi::CString;
+        use std::fs::OpenOptions;
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("control");
+        let c_path = CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+            .unwrap();
+
+        {
+            let _guard = RingGuard::start(&fifo_path);
+            let mut buf = [0u8; 64];
+            let n = reader.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"play act_thinking\n");
+        }
+
+        let mut after = [0u8; 256];
+        let n = reader.read(&mut after).unwrap();
+        let text = std::str::from_utf8(&after[..n]).unwrap();
+        assert!(text.contains("stop act_thinking\n"), "{text}");
     }
 }

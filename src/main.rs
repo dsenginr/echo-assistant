@@ -15,7 +15,7 @@ use dotdot_bridge::bridge::init::run_init;
 use dotdot_bridge::bridge::server::BridgeServer;
 use dotdot_bridge::bridge::service::run_install_service;
 use dotdot_bridge::bridge::standalone::run_standalone;
-use dotdot_bridge::config::{AppConfig, MuseConfig, resolve_dotenv_path};
+use dotdot_bridge::config::{AppConfig, resolve_dotenv_path};
 use dotdot_bridge::muse::cli as muse_cli;
 use dotdot_bridge::muse::state::StateStore;
 use dotdot_bridge::satellite::{run_satellite_check, run_satellite_daemon};
@@ -112,7 +112,7 @@ enum Commands {
         #[command(subcommand)]
         command: SatelliteCommands,
     },
-    /// Muse link commands: status, unpair, one-shot questions.
+    /// Muse link commands: status, pair, unpair, one-shot questions.
     Muse {
         /// Directory of the Muse state (default: `[backends.muse] state_dir`).
         #[arg(long, global = true)]
@@ -136,6 +136,15 @@ enum MuseCommands {
         /// per device.
         #[arg(long)]
         live: bool,
+    },
+    /// Open a Bluetooth LE pairing window for the Muse mobile app.
+    Pair {
+        /// Pair again even if a saved pairing already exists.
+        #[arg(long)]
+        force: bool,
+        /// Seconds to keep the pairing window open (default: 600 = 10 minutes).
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout: u64,
     },
     /// Remove the pairing and the owner's data; the device identity stays.
     Unpair,
@@ -377,10 +386,11 @@ async fn run_muse(
         Some(path) => Some(path),
         None => default_config.is_file().then_some(default_config.clone()),
     };
-    let muse_cfg = match &config_path {
-        Some(path) => AppConfig::load(path)?.backends.muse,
-        None => MuseConfig::default(),
+    let app_cfg = match &config_path {
+        Some(path) => AppConfig::load(path)?,
+        None => AppConfig::default(),
     };
+    let muse_cfg = &app_cfg.backends.muse;
     let dotenv_path = resolve_dotenv_path(
         config_path.as_deref().unwrap_or(&default_config),
         dotenv.as_deref(),
@@ -389,7 +399,15 @@ async fn run_muse(
     let sdk_token = muse_cfg.resolve_sdk_token(dotenv_path.as_deref());
 
     let report = match command {
-        MuseCommands::Status { live } => muse_cli::status(store, &muse_cfg, sdk_token, live).await,
+        MuseCommands::Status { live } => muse_cli::status(store, muse_cfg, sdk_token, live).await,
+        MuseCommands::Pair { force, timeout } => {
+            let args = muse_cli::PairArgs {
+                force,
+                timeout: Duration::from_secs(timeout),
+                ring_control_fifo: PathBuf::from(&app_cfg.satellite.ring_control_fifo),
+            };
+            muse_cli::pair(store, sdk_token, &args).await
+        }
         MuseCommands::Unpair => {
             tokio::task::spawn_blocking(move || muse_cli::unpair(&store)).await?
         }
@@ -405,7 +423,7 @@ async fn run_muse(
                 out,
                 wait: Duration::from_secs(wait),
             };
-            match muse_cli::build_service(store, &muse_cfg, sdk_token) {
+            match muse_cli::build_service(store, muse_cfg, sdk_token) {
                 Ok(service) => muse_cli::ask(&service, muse_cfg.chat, &args).await,
                 Err(e) => muse_cli::Report {
                     stderr: format!("{e}\n"),

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::config::{AppConfig, DeployMode, SatelliteConfig, expand_tilde};
+use crate::muse::state::{IDENTITY_FILE, PAIRING_FILE};
 
 pub const OPENRC_INITD: &str = include_str!("../../deploy/openrc/dotdot-satellite.initd");
 pub const OPENRC_INITD_STANDALONE: &str = include_str!("../../deploy/openrc/dotdot.initd");
@@ -214,11 +216,38 @@ pub fn resolve_sherpa_lib_path(config: &AppConfig) -> Option<PathBuf> {
     }
 }
 
+/// Local Muse pairing files (`identity.json` and `pairing.json`) copied to the
+/// Dot when `deploy.muse_state_dir` is set (the fallback pairing workflow).
+#[derive(Clone)]
+pub struct MuseStatePayload {
+    pub identity_json: String,
+    pub pairing_json: String,
+}
+
+impl fmt::Debug for MuseStatePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuseStatePayload")
+            .field("identity_bytes", &self.identity_json.len())
+            .field("pairing_json", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Build the ordered deployment plan for the Echo Dot.
 ///
 /// `env_payload` is the full `.env` content to stream to the Dot (or `None` to skip it).
 /// Secrets are placed exclusively in `redacted_stdin` and never embedded in shell arguments.
 pub fn build_deploy_plan(config: &AppConfig, env_payload: Option<&str>) -> Result<Vec<DeployStep>> {
+    build_deploy_plan_with_muse(config, env_payload, None)
+}
+
+/// Build the ordered deployment plan, optionally streaming local Muse
+/// `identity.json` and `pairing.json` files to `[backends.muse] state_dir`.
+pub fn build_deploy_plan_with_muse(
+    config: &AppConfig,
+    env_payload: Option<&str>,
+    muse_state: Option<&MuseStatePayload>,
+) -> Result<Vec<DeployStep>> {
     let mode = config.deploy.mode;
     let svc = service_name(mode);
     let standalone = mode == DeployMode::Standalone;
@@ -338,6 +367,35 @@ pub fn build_deploy_plan(config: &AppConfig, env_payload: Option<&str>) -> Resul
                 redacted_stdin: Some(payload.to_string()),
             },
         });
+    }
+
+    // 5b. Optional fallback pairing state (`identity.json` + `pairing.json`, mode 0600 in 0700 dir).
+    if let Some(muse) = muse_state {
+        let muse_dir = config.backends.muse.state_dir.trim().trim_end_matches('/');
+        if muse_dir.is_empty() || !muse_dir.starts_with('/') {
+            bail!("backends.muse.state_dir must be an absolute path, got `{muse_dir}`");
+        }
+        let muse_dir_q = shell_quote(muse_dir);
+        for (step_name, file_name, payload) in [
+            ("write-muse-identity", IDENTITY_FILE, &muse.identity_json),
+            ("write-muse-pairing", PAIRING_FILE, &muse.pairing_json),
+        ] {
+            let dst = format!("{muse_dir}/{file_name}");
+            let tmp = format!("{dst}.tmp");
+            let dst_q = shell_quote(&dst);
+            let tmp_q = shell_quote(&tmp);
+            steps.push(DeployStep {
+                name: step_name.to_string(),
+                summary: format!("Stream {file_name} into {dst} (mode 0600)"),
+                action: StepAction::RemoteShell {
+                    script: format!(
+                        "umask 077 && mkdir -p {muse_dir_q} && chmod 700 {muse_dir_q} && cat > {tmp_q} && chmod 600 {tmp_q} && mv -f {tmp_q} {dst_q}"
+                    ),
+                    plain_stdin: None,
+                    redacted_stdin: Some(payload.clone()),
+                },
+            });
+        }
     }
 
     // 6. Install OpenRC init script.
@@ -631,6 +689,49 @@ fn resolve_env_payload(
     }
 }
 
+/// Read local `identity.json` and `pairing.json` from `deploy.muse_state_dir`
+/// when configured (fallback pairing on another Linux host).
+pub fn resolve_muse_state_payload(
+    config: &AppConfig,
+    dry_run: bool,
+) -> Result<Option<MuseStatePayload>> {
+    let configured = config.deploy.muse_state_dir.trim();
+    if configured.is_empty() {
+        return Ok(None);
+    }
+    let dir = expand_tilde(configured);
+    let read_json_file = |name: &str| -> Result<String> {
+        let path = dir.join(name);
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "failed to read {} (pair on this host first with `dotdot muse --state-dir {} pair`)",
+                path.display(),
+                dir.display()
+            )
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?;
+        if parsed.as_object().is_none_or(serde_json::Map::is_empty) {
+            bail!("{} must be a non-empty JSON object", path.display());
+        }
+        Ok(text)
+    };
+    match (read_json_file(IDENTITY_FILE), read_json_file(PAIRING_FILE)) {
+        (Ok(identity_json), Ok(pairing_json)) => Ok(Some(MuseStatePayload {
+            identity_json,
+            pairing_json,
+        })),
+        (Err(err), _) | (_, Err(err)) if dry_run => {
+            warn!(%err, "Local Muse pairing state missing; continuing dry-run preview");
+            Ok(Some(MuseStatePayload {
+                identity_json: String::new(),
+                pairing_json: String::new(),
+            }))
+        }
+        (Err(err), _) | (_, Err(err)) => Err(err),
+    }
+}
+
 /// Deploy dotdot (satellite or standalone, per `deploy.mode`) to the Echo Dot over SSH.
 pub async fn run_deploy(
     config: &AppConfig,
@@ -638,7 +739,8 @@ pub async fn run_deploy(
     dry_run: bool,
 ) -> Result<()> {
     let env_payload = resolve_env_payload(config, dotenv_path, dry_run)?;
-    let steps = build_deploy_plan(config, env_payload.as_deref())?;
+    let muse_payload = resolve_muse_state_payload(config, dry_run)?;
+    let steps = build_deploy_plan_with_muse(config, env_payload.as_deref(), muse_payload.as_ref())?;
     if dry_run {
         print!("{}", format_dry_run_plan(&steps, &config.deploy.ssh_host));
         return Ok(());
@@ -884,5 +986,46 @@ mod tests {
     fn embedded_openrc_initd_is_present() {
         assert!(OPENRC_INITD.contains("dotdot-satellite"));
         assert!(OPENRC_INITD.contains("taskset"));
+    }
+
+    #[test]
+    fn fallback_muse_state_deploys_redacted_with_strict_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "super-secret-muse-device-token";
+        std::fs::write(
+            dir.path().join(IDENTITY_FILE),
+            r#"{"mac":"02:00:00:ab:cd:ef"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(PAIRING_FILE),
+            format!(r#"{{"access_token":"{secret}","node_id":"gadget-abcdef"}}"#),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.deploy.mode = DeployMode::Standalone;
+        cfg.deploy.muse_state_dir = dir.path().display().to_string();
+
+        let payload = resolve_muse_state_payload(&cfg, false).unwrap().unwrap();
+        assert!(!format!("{payload:?}").contains(secret));
+
+        let steps = build_deploy_plan_with_muse(&cfg, None, Some(&payload)).unwrap();
+        let preview = format_dry_run_plan(&steps, &cfg.deploy.ssh_host);
+        assert!(
+            !preview.contains(secret),
+            "dry-run preview must NEVER leak Muse pairing tokens"
+        );
+        assert!(steps.iter().any(|s| s.name == "write-muse-identity"));
+        assert!(steps.iter().any(|s| s.name == "write-muse-pairing"));
+        assert!(preview.contains("chmod 700 '/var/lib/dotdot/muse'"));
+        assert!(preview.contains("chmod 600 '/var/lib/dotdot/muse/pairing.json.tmp'"));
+        assert!(preview.contains("mv -f '/var/lib/dotdot/muse/pairing.json.tmp'"));
+
+        // Missing files fail outside dry-run, warn and continue in dry-run.
+        let empty = tempfile::tempdir().unwrap();
+        cfg.deploy.muse_state_dir = empty.path().display().to_string();
+        assert!(resolve_muse_state_payload(&cfg, false).is_err());
+        assert!(resolve_muse_state_payload(&cfg, true).unwrap().is_some());
     }
 }

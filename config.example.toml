@@ -76,7 +76,7 @@ vad_rms_threshold = 450.0
 vad_silence_ms = 900
 max_utterance_sec = 20.0
 
-# Muse link (Meta's Muse Gadget SDK): `dotdot muse status | unpair | ask`.
+# Muse link (Meta's Muse Gadget SDK): `dotdot muse status | pair | unpair | ask`.
 # The SDK token (MUSE_SDK_TOKEN) belongs in .env only, never here.
 [backends.muse]
 state_dir = "/var/lib/dotdot/muse"   # identity.json, pairing.json, dot.json (directory mode 700)
@@ -120,3 +120,5 @@ remote_dir = "/var/lib/dotdot"
 satellite_binary_path = ""
 # Optional local path to prebuilt aarch64-linux-musl libsherpa-onnx-c-api.so (uploaded when set; otherwise verified on device)
 sherpa_lib_path = ""
+# Optional local Muse state dir (identity.json + pairing.json) to copy to the Dot when paired on another Linux host
+muse_state_dir = ""
