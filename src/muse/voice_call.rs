@@ -1197,9 +1197,7 @@ pub async fn run_realtime_call(
 
     // 3. Explicit `/voice/end-call` + stream teardown (never skipped on cancel/error).
     let cleanup_res = finish_call(&port, stream.as_ref(), &mut state, config.cleanup_timeout).await;
-    if let Err(err) = run_res {
-        return Err(err);
-    }
+    run_res?;
     if let Err(err) = cleanup_res {
         debug!(error = %err, "Realtime voice call cleanup reported error");
     }
