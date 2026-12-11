@@ -44,6 +44,10 @@ use crate::muse::link::{self, LinkError, LinkSession, MAX_VOICE_BYTES, Reply as 
 use crate::muse::service::{HttpAccount, LinkServe, MuseService, ServiceConfig, StopHandle};
 use crate::muse::state::StateStore;
 use crate::muse::turn::{MuseTurn, ReplayScope, ReplyReader, TurnOptions};
+use crate::muse::voice_call::{
+    RealtimeEvent, VoiceCallConfig, VoiceCallPort, resample_16k_to_24k, resample_24k_to_16k,
+    run_realtime_call,
+};
 use crate::protocol::SessionState;
 use crate::satellite::hardware::{MuteWatcher, RingController};
 
@@ -351,6 +355,7 @@ pub(crate) trait SessionRuntime: Send + Sync {
         speech_stopper: Arc<dyn SpeechStopper>,
     ) -> BoxedFuture<'_, Result<(), BackendError>>;
     fn current_session(&self) -> Option<Arc<dyn MuseSessionPort>>;
+    fn current_voice_port(&self) -> Option<Arc<dyn VoiceCallPort>>;
     fn resolve_chat_id(&self) -> BoxedFuture<'_, Result<Option<String>, String>>;
     fn silence_alert(&self) -> BoxedFuture<'_, bool>;
     fn shutdown(&self) -> BoxedFuture<'_, ()>;
@@ -503,6 +508,12 @@ impl SessionRuntime for LiveMuseRuntime {
     }
 
     fn current_session(&self) -> Option<Arc<dyn MuseSessionPort>> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let session = guard.active_rx.as_ref()?.borrow().clone()?;
+        Some(Arc::new(session))
+    }
+
+    fn current_voice_port(&self) -> Option<Arc<dyn VoiceCallPort>> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let session = guard.active_rx.as_ref()?.borrow().clone()?;
         Some(Arc::new(session))
@@ -768,6 +779,8 @@ struct MuseState {
     replay_scope: ReplayScope,
     turn_task: Option<JoinHandle<()>>,
     listen_timer: Option<JoinHandle<()>>,
+    realtime_uplink: Option<mpsc::Sender<Vec<u8>>>,
+    realtime_stop: Option<watch::Sender<bool>>,
 }
 
 /// Muse Q&A voice backend implementing [`VoiceBackend`].
@@ -806,6 +819,8 @@ impl MuseBackend {
                 replay_scope: ReplayScope::default(),
                 turn_task: None,
                 listen_timer: None,
+                realtime_uplink: None,
+                realtime_stop: None,
             })),
         }
     }
@@ -1370,7 +1385,7 @@ struct MuseSpeechStopper {
 impl SpeechStopper for MuseSpeechStopper {
     fn stop_speech(&self) -> BoxedFuture<'_, bool> {
         Box::pin(async move {
-            let (was_active, events, turn_task) = {
+            let (was_active, events, turn_task, rt_stop) = {
                 let mut guard = self.state.lock().await;
                 let was_active = guard.call_active || guard.busy || guard.turn_task.is_some();
                 if !was_active {
@@ -1378,6 +1393,8 @@ impl SpeechStopper for MuseSpeechStopper {
                 }
                 guard.call_gen = guard.call_gen.wrapping_add(1);
                 let turn_task = guard.turn_task.take();
+                let rt_stop = guard.realtime_stop.take();
+                guard.realtime_uplink = None;
                 if let Some(timer) = guard.listen_timer.take() {
                     timer.abort();
                 }
@@ -1385,12 +1402,18 @@ impl SpeechStopper for MuseSpeechStopper {
                 guard.busy = false;
                 guard.speech_seen = false;
                 guard.vad.reset();
-                (true, guard.events.clone(), turn_task)
+                (true, guard.events.clone(), turn_task, rt_stop)
             };
 
-            if let Some(task) = turn_task {
-                task.abort();
-                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, task).await;
+            if let Some(stop) = rt_stop {
+                let _ = stop.send(true);
+            }
+            if let Some(task) = turn_task
+                && tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .is_err()
+            {
+                debug!("Timed out waiting for stopped Muse turn task");
             }
             if let Some(tx) = events {
                 let _ = tx
@@ -1405,6 +1428,161 @@ impl SpeechStopper for MuseSpeechStopper {
     }
 }
 
+impl MuseBackend {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_realtime_session(
+        config: AppConfig,
+        runtime: Arc<dyn SessionRuntime>,
+        state: Arc<Mutex<MuseState>>,
+        call_gen: u64,
+        port: Arc<dyn VoiceCallPort>,
+        uplink_rx: mpsc::Receiver<Vec<u8>>,
+        stop_rx: watch::Receiver<bool>,
+        events: Option<mpsc::Sender<BackendEvent>>,
+    ) {
+        let m = &config.backends.muse;
+        let thread_id = match m.chat {
+            MuseChat::Main => None,
+            MuseChat::Dedicated => runtime.resolve_chat_id().await.ok().flatten(),
+        };
+        let vc_cfg = VoiceCallConfig {
+            thread_id,
+            half_duplex: m.realtime_half_duplex,
+            idle_timeout: Duration::from_secs_f64(m.realtime_idle_timeout_sec),
+            overall_timeout: Duration::from_secs_f64(m.realtime_overall_timeout_sec),
+            ..VoiceCallConfig::default()
+        };
+
+        let (rt_ev_tx, mut rt_ev_rx) = mpsc::channel::<RealtimeEvent>(64);
+        let frame_bytes = config.pipewire.frame_bytes();
+        let frame_interval = Duration::from_millis(u64::from(config.pipewire.frame_ms));
+        let ev_tx = events.clone();
+
+        let consumer = tokio::spawn(async move {
+            let mut paced = PacedDownlink::new(frame_bytes, frame_interval);
+            let mut speaking = false;
+            while let Some(ev) = rt_ev_rx.recv().await {
+                match ev {
+                    RealtimeEvent::Ready { .. } => {
+                        speaking = false;
+                        if let Some(tx) = &ev_tx {
+                            let _ = tx
+                                .send(BackendEvent::State {
+                                    state: SessionState::Listening,
+                                    reason: None,
+                                })
+                                .await;
+                        }
+                    }
+                    RealtimeEvent::Working(true) => {
+                        if !speaking && let Some(tx) = &ev_tx {
+                            let _ = tx
+                                .send(BackendEvent::State {
+                                    state: SessionState::Thinking,
+                                    reason: None,
+                                })
+                                .await;
+                        }
+                    }
+                    RealtimeEvent::Working(false) => {
+                        if speaking {
+                            paced.flush(ev_tx.as_ref()).await;
+                            speaking = false;
+                        }
+                        if let Some(tx) = &ev_tx {
+                            let _ = tx
+                                .send(BackendEvent::State {
+                                    state: SessionState::Listening,
+                                    reason: None,
+                                })
+                                .await;
+                        }
+                    }
+                    RealtimeEvent::Audio24k(pcm_24k) => {
+                        let pcm_16k =
+                            tokio::task::spawn_blocking(move || resample_24k_to_16k(&pcm_24k))
+                                .await
+                                .unwrap_or_default();
+                        if pcm_16k.is_empty() {
+                            continue;
+                        }
+                        if !speaking {
+                            speaking = true;
+                            if let Some(tx) = &ev_tx {
+                                let _ = tx
+                                    .send(BackendEvent::State {
+                                        state: SessionState::Speaking,
+                                        reason: None,
+                                    })
+                                    .await;
+                            }
+                        }
+                        if !paced.push(ev_tx.as_ref(), &pcm_16k).await {
+                            break;
+                        }
+                    }
+                    RealtimeEvent::PlaybackFlushed => {
+                        speaking = false;
+                        paced = PacedDownlink::new(frame_bytes, frame_interval);
+                        if let Some(tx) = &ev_tx {
+                            let _ = tx
+                                .send(BackendEvent::State {
+                                    state: SessionState::Listening,
+                                    reason: Some("barge_in".to_string()),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            if speaking {
+                paced.flush(ev_tx.as_ref()).await;
+            }
+        });
+
+        let result = run_realtime_call(port, vc_cfg, uplink_rx, rt_ev_tx, stop_rx).await;
+        let _ = consumer.await;
+
+        let still_same = {
+            let mut guard = state.lock().await;
+            if guard.call_gen != call_gen {
+                false
+            } else {
+                guard.call_active = false;
+                guard.busy = false;
+                guard.realtime_uplink = None;
+                guard.realtime_stop = None;
+                true
+            }
+        };
+        if !still_same {
+            return;
+        }
+
+        match result {
+            Ok(summary) => {
+                if let Some(tx) = &events {
+                    let _ = tx
+                        .send(BackendEvent::State {
+                            state: SessionState::Idle,
+                            reason: Some(summary.reason),
+                        })
+                        .await;
+                }
+            }
+            Err(err) => {
+                Self::emit_failure(
+                    events.as_ref(),
+                    "realtime_call",
+                    "muse_realtime_failed",
+                    &err.to_string(),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 impl VoiceBackend for MuseBackend {
     fn name(&self) -> &'static str {
         "muse"
@@ -1412,13 +1590,6 @@ impl VoiceBackend for MuseBackend {
 
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
-            if self.config.backends.muse.mode == MuseMode::Realtime {
-                return Err(BackendError::Unavailable(
-                    "Muse realtime mode is not implemented yet (M8); \
-                     set backends.muse.mode = \"turns\""
-                        .to_string(),
-                ));
-            }
             self.state.lock().await.events = Some(events.clone());
             let stopper: Arc<dyn SpeechStopper> = Arc::new(MuseSpeechStopper {
                 state: Arc::clone(&self.state),
@@ -1429,6 +1600,75 @@ impl VoiceBackend for MuseBackend {
 
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
+            if self.config.backends.muse.mode == MuseMode::Realtime {
+                let Some(voice_port) = self.runtime.current_voice_port() else {
+                    let events = self.state.lock().await.events.clone();
+                    warn!(
+                        step = "connect",
+                        "Muse link is not registered; refusing to start realtime voice call"
+                    );
+                    if let Some(tx) = events {
+                        let _ = tx
+                            .send(BackendEvent::Earcon(EARCON_ERROR.to_string()))
+                            .await;
+                    }
+                    return Err(BackendError::Unavailable(
+                        "Muse is not connected (check `dotdot muse status`)".to_string(),
+                    ));
+                };
+
+                let (events, prev_turn, prev_stop) = {
+                    let mut guard = self.state.lock().await;
+                    if guard.call_active {
+                        return Ok(());
+                    }
+                    let prev_turn = guard.turn_task.take();
+                    let prev_stop = guard.realtime_stop.take();
+                    if let Some(prev_timer) = guard.listen_timer.take() {
+                        prev_timer.abort();
+                    }
+                    guard.call_gen = guard.call_gen.wrapping_add(1);
+                    let call_gen = guard.call_gen;
+                    guard.call_active = true;
+                    guard.busy = false;
+                    let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(64);
+                    let (stop_tx, stop_rx) = watch::channel(false);
+                    guard.realtime_uplink = Some(uplink_tx);
+                    guard.realtime_stop = Some(stop_tx);
+                    let events = guard.events.clone();
+                    let config = self.config.clone();
+                    let runtime = Arc::clone(&self.runtime);
+                    let state = Arc::clone(&self.state);
+                    let ev_clone = events.clone();
+                    guard.turn_task = Some(tokio::spawn(async move {
+                        Self::run_realtime_session(
+                            config, runtime, state, call_gen, voice_port, uplink_rx, stop_rx,
+                            ev_clone,
+                        )
+                        .await;
+                    }));
+                    (events, prev_turn, prev_stop)
+                };
+
+                if let Some(stop) = prev_stop {
+                    let _ = stop.send(true);
+                }
+                if let Some(prev) = prev_turn {
+                    prev.abort();
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, prev).await;
+                }
+                if let Some(tx) = events {
+                    let _ = tx.send(BackendEvent::Earcon(EARCON_WAKE.to_string())).await;
+                    let _ = tx
+                        .send(BackendEvent::State {
+                            state: SessionState::Connecting,
+                            reason: None,
+                        })
+                        .await;
+                }
+                return Ok(());
+            }
+
             if self.runtime.current_session().is_none() {
                 let events = self.state.lock().await.events.clone();
                 warn!(
@@ -1493,10 +1733,12 @@ impl VoiceBackend for MuseBackend {
 
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
-            let (events, turn_task) = {
+            let (events, turn_task, rt_stop) = {
                 let mut guard = self.state.lock().await;
                 guard.call_gen = guard.call_gen.wrapping_add(1);
                 let turn_task = guard.turn_task.take();
+                let rt_stop = guard.realtime_stop.take();
+                guard.realtime_uplink = None;
                 if let Some(timer) = guard.listen_timer.take() {
                     timer.abort();
                 }
@@ -1504,10 +1746,19 @@ impl VoiceBackend for MuseBackend {
                 guard.busy = false;
                 guard.speech_seen = false;
                 guard.vad.reset();
-                (guard.events.clone(), turn_task)
+                (guard.events.clone(), turn_task, rt_stop)
             };
 
-            if let Some(task) = turn_task {
+            if let Some(stop) = rt_stop {
+                let _ = stop.send(true);
+                if let Some(task) = turn_task
+                    && tokio::time::timeout(Duration::from_secs(2), task)
+                        .await
+                        .is_err()
+                {
+                    debug!("Timed out waiting for realtime voice call end-call cleanup");
+                }
+            } else if let Some(task) = turn_task {
                 task.abort();
                 let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, task).await;
             }
@@ -1526,6 +1777,21 @@ impl VoiceBackend for MuseBackend {
 
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
+            if self.config.backends.muse.mode == MuseMode::Realtime {
+                let tx = {
+                    let guard = self.state.lock().await;
+                    if !guard.call_active || guard.muted {
+                        return Ok(());
+                    }
+                    guard.realtime_uplink.clone()
+                };
+                if let Some(tx) = tx {
+                    let pcm_24k = resample_16k_to_24k(&pcm);
+                    let _ = tx.try_send(pcm_24k);
+                }
+                return Ok(());
+            }
+
             let mut guard = self.state.lock().await;
             if !guard.call_active || guard.muted || guard.busy {
                 return Ok(());
@@ -1583,10 +1849,12 @@ impl VoiceBackend for MuseBackend {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let turn_task = {
+            let (turn_task, rt_stop) = {
                 let mut guard = self.state.lock().await;
                 guard.call_gen = guard.call_gen.wrapping_add(1);
                 let turn_task = guard.turn_task.take();
+                let rt_stop = guard.realtime_stop.take();
+                guard.realtime_uplink = None;
                 if let Some(timer) = guard.listen_timer.take() {
                     timer.abort();
                 }
@@ -1594,8 +1862,11 @@ impl VoiceBackend for MuseBackend {
                 guard.busy = false;
                 guard.speech_seen = false;
                 guard.vad.reset();
-                turn_task
+                (turn_task, rt_stop)
             };
+            if let Some(stop) = rt_stop {
+                let _ = stop.send(true);
+            }
             if let Some(task) = turn_task {
                 task.abort();
                 let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, task).await;
@@ -1965,6 +2236,10 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .map(|p| Arc::clone(p) as Arc<dyn MuseSessionPort>)
+        }
+
+        fn current_voice_port(&self) -> Option<Arc<dyn VoiceCallPort>> {
+            None
         }
 
         fn resolve_chat_id(&self) -> BoxedFuture<'_, Result<Option<String>, String>> {
@@ -2551,15 +2826,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn mute_drops_uplink_and_realtime_mode_is_rejected_until_m8() {
+    async fn mute_drops_uplink_and_offline_realtime_start_fails_visibly() {
         let mut rt_cfg = test_config();
         rt_cfg.backends.muse.mode = MuseMode::Realtime;
         let rt_backend = MuseBackend::with_runtime(rt_cfg, Arc::new(FakeRuntime::disconnected()));
-        let (tx, _rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(16);
+        rt_backend.start(tx).await.unwrap();
         assert!(matches!(
-            rt_backend.start(tx).await,
+            rt_backend.start_call().await,
             Err(BackendError::Unavailable(_))
         ));
+        assert!(matches!(
+            next_ev(&mut rx).await,
+            BackendEvent::Earcon(n) if n == EARCON_ERROR
+        ));
+        rt_backend.shutdown().await;
 
         let port = Arc::new(FakePort::new());
         let backend = MuseBackend::with_runtime(

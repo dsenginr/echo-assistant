@@ -893,6 +893,46 @@ impl LinkSession {
         }
         unreachable!("the fallback path returns or errors")
     }
+
+    /// Open a bidirectional NDJSON realtime voice stream
+    /// (`POST /voice/realtime?call_id=...`, M8).
+    pub async fn open_voice_realtime(&self, call_id: &str) -> Result<StreamingRequest, LinkError> {
+        self.check_live()?;
+        let encoded = quote_component(call_id);
+        let path = format!("/voice/realtime?call_id={encoded}");
+        Ok(self
+            .inner
+            .conn
+            .stream_request(
+                "POST",
+                &path,
+                &http_headers(&[Header::new(
+                    "Content-Type",
+                    "application/x-ndjson; charset=utf-8",
+                )]),
+                ServiceType::Daemon,
+                StreamLimits::default(),
+            )
+            .await?)
+    }
+
+    /// Explicitly close a realtime voice call (`POST /voice/end-call`, M8).
+    pub async fn end_voice_call(
+        &self,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<Reply, LinkError> {
+        let raw = serde_json::to_vec(body).expect("a JSON value serializes");
+        self.request(
+            "POST",
+            "/voice/end-call",
+            &raw,
+            &http_headers(&[Header::new("Content-Type", "application/json")]),
+            timeout,
+            ServiceType::Daemon,
+        )
+        .await
+    }
 }
 
 const SUBSCRIBE_PATH: &str = "/chat/subscribe";
