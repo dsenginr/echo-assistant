@@ -457,6 +457,387 @@ async def sc_tts_fallback(vm, sdk):
     await vm.expect_closed("after the audio")
 
 
+# ---------------------------------------------------------------------------
+# Link-session scenarios: the client side is the real Rust `LinkSession`
+# (tests/muse_conformance.rs, the `link_*` tests). They mirror
+# linux/tests/test_link_client.py and test_spoken_turns.py.
+# ---------------------------------------------------------------------------
+
+LINK_GUIDE = "# Echo Dot\n\nTap to toggle.\n"
+VERSION = "0.1.1"
+CONTROL_RESET = "client closed stream"
+
+
+def expected_register_params(sdk, pad: int = 0) -> dict:
+    commands = {"system.run": {"description": "run", "required": {}, "optional": {}}}
+    if pad:
+        commands["fixture.pad"] = {"description": "p" * pad, "required": {}, "optional": {}}
+    commands["device.guide"] = sdk.device_guide_spec
+    return {
+        "node_id": NODE_ID, "display_name": "Echo Dot", "platform": "linux",
+        "version": VERSION, "device_family": "gadget", "model_id": "dotdot-echo-dot",
+        "metadata": {"model_name": "Echo Dot 2nd gen"}, "is_wakeup_supported": False,
+        "commands_v2": commands,
+    }
+
+
+async def link_register(vm, sdk, *, name="Muse of Tests", me_status=200, pad=0, ack=True):
+    """The common head: control stream, link.register (exactly the SDK's
+    params, with a uuid id) answered ok, then GET /api/gadget/me answered."""
+    vm.step = "control stream request"
+    await vm.accept_control_stream()
+    vm.step = "link.register"
+    register = await vm.next_message()
+    expect(register["type"], "req", "register type")
+    expect(register["method"], "link.register", "register method")
+    check(UUID_RE.fullmatch(register["id"]) is not None, "register id is not a UUID")
+    expect(register["params"], expected_register_params(sdk, pad), "register params")
+    expect(set(register), {"type", "id", "method", "params"}, "register keys")
+    if not ack:
+        return register
+    await vm.send_message({"type": "res", "id": register["id"], "ok": True})
+    vm.step = "GET /api/gadget/me"
+    service, frame = await vm.next_request()
+    expect_request(service, frame, sdk, sdk.ServiceType.SERVICE_GADGET, "GET", "/api/gadget/me")
+    check_app_headers(frame)
+    expect(frame.value.body, b"", "me body")
+    if me_status == 200:
+        body = json.dumps({"ok": True, "result": {"api_version": 1, "device_node_id": NODE_ID,
+                                                  "muse_name": name}}).encode()
+    else:
+        body = b'{"ok":false}'
+    await vm.response(frame.stream_id, body, status=me_status, end=True)
+    return register
+
+
+async def expect_control_reset(vm, sdk) -> None:
+    """The link ended: the client resets the control stream, then closes."""
+    vm.step = "control stream reset"
+    service, frame = await vm.next_request()
+    expect_reset(service, frame, sdk, sdk.ServiceType.SERVICE_GADGET, vm.stream_id, CONTROL_RESET)
+    await vm.expect_closed()
+
+
+async def drain_until_closed(vm) -> None:
+    """Whatever the client still sends is fine; it must close the WebSocket."""
+    try:
+        while True:
+            await vm.recv()
+    except Closed:
+        return
+
+
+async def sc_link_session(vm, sdk):
+    """link.register, GET /api/gadget/me, then invokes: device.guide answered
+    locally (message split across body chunks), a command with params and
+    timeout_ms, a non-string command, a panicking handler, a handler result
+    that is not an object, and an invoke without an id (ignored). Ends with
+    node.unpaired."""
+    await link_register(vm, sdk)
+    vm.step = "invokes"
+    await vm.chunk(vm.stream_id, b"\x00\x00\x00\x00")  # keepalive
+    raw = sdk.encode_message({"method": "link.invoke", "id": "inv-guide", "command": "device.guide"})
+    await vm.chunk(vm.stream_id, raw[:7])
+    await asyncio.sleep(0.05)
+    await vm.chunk(vm.stream_id, raw[7:])
+    await vm.send_message({"method": "link.invoke", "id": "inv-run", "command": "system.run",
+                           "params": {"argv": ["true"], "text": "héllo \U0001F600"},
+                           "timeout_ms": 5000})
+    await vm.send_message({"method": "link.invoke", "id": "inv-num", "command": 42})
+    await vm.send_message({"method": "link.invoke", "id": "inv-panic", "command": "fixture.panic",
+                           "params": {"secret": "hunter2"}})
+    await vm.send_message({"method": "link.invoke", "id": "inv-invalid",
+                           "command": "fixture.invalid"})
+    await vm.send_message({"method": "link.invoke", "command": "fixture.noid"})
+    results = {}
+    while len(results) < 5:
+        message = await vm.next_message()
+        results[message["id"]] = message
+    expect(results, {
+        "inv-guide": {"method": "link.result", "id": "inv-guide", "ok": True,
+                      "payload": {"format": "markdown", "guide": LINK_GUIDE}},
+        "inv-run": {"method": "link.result", "id": "inv-run", "ok": True,
+                    "payload": {"exit_code": 0, "stdout": "hi\n"}},
+        "inv-num": {"method": "link.result", "id": "inv-num", "ok": False,
+                    "error": "command must be a string"},
+        "inv-panic": {"method": "link.result", "id": "inv-panic", "ok": False,
+                      "error": "command failed"},
+        "inv-invalid": {"method": "link.result", "id": "inv-invalid", "ok": False,
+                        "error": "command failed"},
+    }, "link.results")
+    vm.step = "node.unpaired"
+    await vm.send_message({"event": "node.unpaired"})
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_invoke_cap(vm, sdk):
+    """Six slow invokes at once: the client runs at most four, so the last two
+    results arrive about one command-duration after the first four."""
+    import time
+    await link_register(vm, sdk)
+    vm.step = "six slow invokes"
+    for i in range(6):
+        await vm.send_message({"method": "link.invoke", "id": f"s{i}", "command": "slow.cmd"})
+    stamps = []
+    for _ in range(6):
+        message = await vm.next_message()
+        expect((message["method"], message["ok"]), ("link.result", True), "slow result")
+        stamps.append(time.monotonic())
+    first_four = stamps[3] - stamps[0]
+    gap = stamps[4] - stamps[3]
+    check(first_four < 0.3, f"the first four results spread over {first_four:.2f}s")
+    check(gap >= 0.3, f"the fifth result came {gap:.2f}s after the fourth (cap not enforced?)")
+    await vm.send_message({"event": "link.unpaired"})
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_big(vm, sdk):
+    """A register message of about 100 KB (uploaded in several body chunks), an
+    invoke of exactly the 4 MiB inbound cap, and a command result over the
+    256 KiB budget, which the client turns into 'command failed'."""
+    await link_register(vm, sdk, pad=100_000)
+    vm.step = "4 MiB invoke"
+    limit = 4 * 1024 * 1024
+    overhead = len(sdk.encode_message({"method": "link.invoke", "id": "big", "command": "fixture.big",
+                                       "params": {"blob": ""}}))
+    blob = "x" * (limit + 4 - overhead)
+    raw = sdk.encode_message({"method": "link.invoke", "id": "big", "command": "fixture.big",
+                              "params": {"blob": blob}})
+    expect(len(raw), limit + 4, "invoke size")
+    await vm.chunk(vm.stream_id, raw)
+    result = await vm.next_message()
+    expect(result, {"method": "link.result", "id": "big", "ok": True,
+                    "payload": {"len": len(blob)}}, "big result")
+    vm.step = "oversize result"
+    await vm.send_message({"method": "link.invoke", "id": "huge", "command": "fixture.huge"})
+    result = await vm.next_message()
+    expect(result, {"method": "link.result", "id": "huge", "ok": False,
+                    "error": "command failed"}, "huge result")
+    await vm.send_message({"event": "link.unpaired"})
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_rejected(vm, sdk):
+    """link.register answered with an error: the session ends Forbidden and
+    never reports ready."""
+    register = await link_register(vm, sdk, ack=False)
+    await vm.send_message({"type": "res", "id": register["id"], "ok": False, "error": "nope"})
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_control_403(vm, sdk):
+    """The control stream itself is refused with 403: Forbidden."""
+    await vm.accept_control_stream(status=403)
+    await drain_until_closed(vm)
+
+
+async def sc_link_stop(vm, sdk):
+    """Registered; the client then stops (or is dropped): control reset, close."""
+    await link_register(vm, sdk)
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_unpaired(vm, sdk):
+    """link.unpaired pushed after registration: Unpaired."""
+    await link_register(vm, sdk)
+    await vm.send_message({"event": "link.unpaired"})
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_no_name(vm, sdk):
+    """GET /api/gadget/me answered 500: the session stays up with no name."""
+    await link_register(vm, sdk, me_status=500)
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_closed_ws(vm, sdk):
+    """The VM closes the WebSocket after registration: Closed."""
+    await link_register(vm, sdk)
+    await vm.ws.close()
+    await drain_until_closed(vm)
+
+
+async def sc_link_closed_reset(vm, sdk):
+    """The VM resets the control stream: Closed."""
+    await link_register(vm, sdk)
+    await vm.reset(vm.stream_id, "bye")
+    await drain_until_closed(vm)
+
+
+def voice_item(data: bytes) -> dict:
+    return {"type": "file", "mime_type": "audio/wav", "filename": "voice_note.wav",
+            "data_base64": base64.b64encode(data).decode()}
+
+
+async def read_chat_post(vm, sdk):
+    """One POST /chat/stream on the daemon (inline or uploaded in parts)."""
+    D = sdk.ServiceType.SERVICE_DAEMON
+    service, head = await vm.next_request()
+    expect(service, D, "chat service")
+    expect((head.kind, head.value.verb, head.value.path), ("request", "POST", "/chat/stream"),
+           "chat request line")
+    check_app_headers(head, content_type="application/json")
+    body = bytearray(head.value.body)
+    done = head.value.end_body
+    while not done:
+        service, part = await vm.next_request()
+        expect((service, part.stream_id, part.kind), (D, head.stream_id, "body_chunk"), "part")
+        body += part.value.data
+        done = part.value.end_body
+    return head, json.loads(body)
+
+
+async def sc_link_chat(vm, sdk):
+    """send_chat and send_voice bodies (the SDK's test_spoken_turns and
+    test_link_client layouts, byte-for-byte JSON equal), their replies, and a
+    voice note large enough to upload in parts."""
+    wav = b"WAV"
+    b64 = voice_item(wav)
+    text = lambda t: {"type": "text", "text": t}  # noqa: E731
+    dictation = {"message": "Hello", "device_id": NODE_ID, "session_id": "side-chat",
+                 "output_modality": "text"}
+    voice_note = {"message": "Describe the sound.", "device_id": NODE_ID,
+                  "session_id": "side-chat", "output_modality": "text",
+                  "items": [text("Describe the sound."), b64]}
+    big = pattern(100_000)
+    plan = [
+        ({**dictation, "device": "mcu-wearable"}, 200, b'{"accepted":true}'),
+        (dictation, 200, b'{"accepted":true}'),
+        (dictation, 200, b'{"accepted":true}'),
+        ({**voice_note, "device": "mcu-wearable"}, 200, b'{"accepted":true}'),
+        (voice_note, 200, b'{"accepted":true}'),
+        (voice_note, 200, b'{"accepted":true}'),
+        ({"message": "Hello", "device_id": NODE_ID, "output_modality": "voice"}, 200, b"{}"),
+        ({"message": "Use concise robot replies.", "device_id": NODE_ID,
+          "session_id": "existing-chat", "output_modality": "voice",
+          "items": [text("Use concise robot replies."), b64]}, 200, b"{}"),
+        ({"message": "  \n", "device_id": NODE_ID, "items": [b64]}, 200, b"{}"),
+        ({"message": "", "device_id": NODE_ID, "items": [b64]}, 200, b"{}"),
+        ({"message": "refused", "device_id": NODE_ID, "output_modality": "text"}, 500,
+         b'{"error":"secret"}'),
+        ({"message": "silent", "device_id": NODE_ID, "output_modality": "text"}, 204, b""),
+        ({"message": "", "device_id": NODE_ID, "output_modality": "voice",
+          "items": [voice_item(big)]}, 200, b'{"ok":true,"message_id":"m-2"}'),
+    ]
+    await link_register(vm, sdk)
+    request_ids = set()
+    for index, (want, status, reply) in enumerate(plan):
+        vm.step = f"chat request {index}"
+        head, body = await read_chat_post(vm, sdk)
+        expect(body, want, f"chat body {index}")
+        request_ids.add(headers_of(head)["x-request-id"])
+        await vm.response(head.stream_id, reply, status=status, end=True)
+    expect(len(request_ids), len(plan), "x-request-id is fresh for every request")
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_side_chat(vm, sdk):
+    """open_side_chat: 200 (the unread stream is cancelled), 404, 500."""
+    D = sdk.ServiceType.SERVICE_DAEMON
+    await link_register(vm, sdk)
+
+    async def lookup(session_id):
+        service, frame = await vm.next_request()
+        expect_request(service, frame, sdk, D, "POST", "/chat/subscribe")
+        check_app_headers(frame, content_type="application/json", accept="application/x-ndjson")
+        expect(json.loads(frame.value.body), {"session_id": session_id}, "subscribe body")
+        return frame
+
+    vm.step = "existing side chat"
+    frame = await lookup("side-1")
+    await vm.response(frame.stream_id, b'{"type":"event","seq":1}\n', end=False,
+                      headers=[("content-type", "application/x-ndjson")])
+    service, reset = await vm.next_request()
+    expect_reset(service, reset, sdk, D, frame.stream_id, "request ended")
+    vm.step = "missing side chat"
+    frame = await lookup("side-2")
+    await vm.response(frame.stream_id, b'{"error":"not found"}', status=404, end=True)
+    vm.step = "refused side chat"
+    frame = await lookup("side-3")
+    await vm.response(frame.stream_id, b'{"error":"internal secret"}', status=500, end=True)
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_subscribe(vm, sdk):
+    """subscribe_chat: events split across chunks (CRLF, a malformed line, a
+    non-event object, an unterminated last event); a refused subscription
+    without a session id (body {}); an event line over 256 KiB, which ends the
+    subscription and cancels the request."""
+    D = sdk.ServiceType.SERVICE_DAEMON
+    await link_register(vm, sdk)
+    vm.step = "subscribe request"
+    service, frame = await vm.next_request()
+    expect_request(service, frame, sdk, D, "POST", "/chat/subscribe")
+    check_app_headers(frame, content_type="application/json", accept="application/x-ndjson")
+    expect(json.loads(frame.value.body), {"session_id": "dot-chat"}, "subscribe body")
+    sid = frame.stream_id
+    e1 = b'{"type":"event","seq":1,"event":"delta.message_start"}\n'
+    e2 = '{"type":"event","seq":2,"event":"delta.text_append","text":"héllo"}\r\n'.encode()
+    e3 = b'{"type":"event","seq":3,"event":"message.assistant"}'
+    await vm.response(sid, e1 + e2[:30], end=False,
+                      headers=[("content-type", "application/x-ndjson")])
+    await asyncio.sleep(0.02)
+    await vm.chunk(sid, e2[30:] + b"this is not json\n")
+    await asyncio.sleep(0.02)
+    await vm.chunk(sid, b'{"type":"ping"}\n\n' + e3[:20])
+    await asyncio.sleep(0.02)
+    await vm.chunk(sid, e3[20:], end=True)
+
+    vm.step = "refused subscription"
+    service, frame = await vm.next_request()
+    expect_request(service, frame, sdk, D, "POST", "/chat/subscribe")
+    expect(json.loads(frame.value.body), {}, "subscribe body without a session")
+    await vm.response(frame.stream_id, b'{"error":"busy"}', status=503, end=True)
+
+    vm.step = "oversize event"
+    service, frame = await vm.next_request()
+    expect_request(service, frame, sdk, D, "POST", "/chat/subscribe")
+    sid = frame.stream_id
+    await vm.response(sid, b'{"type":"event","seq":9}\n', end=False)
+    for _ in range(5):
+        await vm.chunk(sid, b"y" * (64 * 1024))  # one 320 KiB line, no newline
+    service, reset = await vm.next_request()
+    expect_reset(service, reset, sdk, D, sid, "request ended")
+    await expect_control_reset(vm, sdk)
+
+
+async def sc_link_tts(vm, sdk):
+    """stream_tts: 404 on /api/voice/tts-stream then the fallback; the first
+    path served with a URI-quoted id; HTTP 500 and a double 404 as errors; a
+    consumer that stops reading cancels the request."""
+    D = sdk.ServiceType.SERVICE_DAEMON
+    await link_register(vm, sdk)
+
+    async def tts(prefix, quoted, status, chunks=(), end=True):
+        service, frame = await vm.next_request()
+        expect_request(service, frame, sdk, D, "GET", f"{prefix}?message_id={quoted}")
+        check_app_headers(frame, accept="audio/mpeg")
+        await vm.response(frame.stream_id, chunks[0] if chunks else b"", status=status,
+                          end=end and len(chunks) <= 1,
+                          headers=[("content-type", "audio/mpeg")] if status == 200 else [])
+        for i, data in enumerate(chunks[1:], 1):
+            await vm.chunk(frame.stream_id, data, end=end and i == len(chunks) - 1)
+        return frame
+
+    audio = pattern(63_005)
+    vm.step = "fallback"
+    await tts("/api/voice/tts-stream", "m%201", 404)
+    await tts("/voice/tts-stream", "m%201", 200,
+              [audio[:3000], audio[3000:23000], audio[23000:63000], audio[63000:]])
+    vm.step = "quoted id on the first path"
+    await tts("/api/voice/tts-stream", "a%2Fb%3Fc%3D%C3%A9-_.!~*'()", 200, [pattern(20_000)])
+    vm.step = "http error"
+    await tts("/api/voice/tts-stream", "x", 500)
+    vm.step = "both paths 404"
+    await tts("/api/voice/tts-stream", "y", 404)
+    await tts("/voice/tts-stream", "y", 404)
+    vm.step = "consumer stops reading"
+    frame = await tts("/api/voice/tts-stream", "z", 200, [pattern(3000)], end=False)
+    service, reset = await vm.next_request()
+    expect_reset(service, reset, sdk, D, frame.stream_id, "request ended")
+    await expect_control_reset(vm, sdk)
+
+
 SCENARIOS = {
     "handshake": sc_handshake,
     "keepalive": sc_keepalive,
@@ -466,6 +847,20 @@ SCENARIOS = {
     "subscribe": sc_subscribe,
     "resets": sc_resets,
     "tts_fallback": sc_tts_fallback,
+    "link_session": sc_link_session,
+    "link_invoke_cap": sc_link_invoke_cap,
+    "link_big": sc_link_big,
+    "link_rejected": sc_link_rejected,
+    "link_control_403": sc_link_control_403,
+    "link_stop": sc_link_stop,
+    "link_unpaired": sc_link_unpaired,
+    "link_no_name": sc_link_no_name,
+    "link_closed_ws": sc_link_closed_ws,
+    "link_closed_reset": sc_link_closed_reset,
+    "link_chat": sc_link_chat,
+    "link_side_chat": sc_link_side_chat,
+    "link_subscribe": sc_link_subscribe,
+    "link_tts": sc_link_tts,
 }
 # Scenarios decided entirely at the HTTP upgrade.
 UPGRADE_SCENARIOS = {"auth_401", "auth_403", "redirect_same_origin", "redirect_cross_origin"}
@@ -484,6 +879,8 @@ async def run(args) -> int:
 
     import types
 
+    from musegadget import device_guide
+
     sdk = types.SimpleNamespace(  # everything the scenarios need from the SDK
         NoiseFrameDecoder=noise.NoiseFrameDecoder,
         NoiseXXResponder=noise.NoiseXXResponder,
@@ -500,6 +897,7 @@ async def run(args) -> int:
         encode_response_envelope=encode_response_envelope,
         MessageDecoder=MessageDecoder,
         encode_message=encode_message,
+        device_guide_spec=device_guide.SPEC,
     )
     scenario = args.scenario
     done = asyncio.Event()

@@ -13,6 +13,7 @@
 //! that already has `websockets>=15` and `cryptography`).
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,9 @@ use dotdot_bridge::muse::connection::{
     StreamLimits,
 };
 use dotdot_bridge::muse::envelope::{Header, ServiceType};
+use dotdot_bridge::muse::link::{
+    self, CommandHandler, DeviceDescription, LinkError, LinkOptions, LinkSession,
+};
 use dotdot_bridge::muse::transport::{
     CONTROL_PATH, CONTROL_SERVICE, ChatEventDecoder, ControlMessageDecoder, encode_control_message,
 };
@@ -577,5 +581,467 @@ async fn cross_origin_redirect_is_refused() {
     let vm = spawn_vm("redirect_cross_origin").await;
     let err = vm.try_connect(ConnectOptions::default()).await.unwrap_err();
     assert_eq!(err, ConnectError::Rejected(302));
+    vm.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// The link session (`muse::link`), through its real API.
+// ---------------------------------------------------------------------------
+
+const GUIDE: &str = "# Echo Dot\n\nTap to toggle.\n";
+
+fn test_device(pad: usize) -> DeviceDescription {
+    let mut commands =
+        json!({"system.run": {"description": "run", "required": {}, "optional": {}}});
+    if pad > 0 {
+        commands["fixture.pad"] =
+            json!({"description": "p".repeat(pad), "required": {}, "optional": {}});
+    }
+    DeviceDescription::new(
+        NODE_ID,
+        "Echo Dot",
+        "0.1.1",
+        commands,
+        "dotdot-echo-dot",
+        "Echo Dot 2nd gen",
+    )
+    .unwrap()
+    .with_guide(GUIDE)
+    .unwrap()
+}
+
+#[derive(Default)]
+struct TestHandler {
+    calls: Mutex<Vec<(String, Value, Option<u64>)>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl CommandHandler for TestHandler {
+    async fn run_command(&self, name: String, params: Value, timeout_ms: Option<u64>) -> Value {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((name.clone(), params.clone(), timeout_ms));
+        match name.as_str() {
+            "system.run" => json!({"ok": true, "payload": {"exit_code": 0, "stdout": "hi\n"}}),
+            "slow.cmd" => {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                json!({"ok": true})
+            }
+            "fixture.panic" => panic!("secret callback details"),
+            "fixture.invalid" => json!("not an object"),
+            "fixture.big" => {
+                json!({"ok": true, "payload": {"len": params["blob"].as_str().unwrap().len()}})
+            }
+            "fixture.huge" => json!({"ok": true, "payload": "x".repeat(300 * 1024)}),
+            _ => json!({"ok": false, "error": "unknown command"}),
+        }
+    }
+}
+
+impl FakeVm {
+    async fn link(&self, handler: &Arc<TestHandler>, pad: usize) -> LinkSession {
+        LinkSession::connect(
+            &self.endpoint(),
+            TOKEN,
+            ConnectOptions::default(),
+            test_device(pad),
+            handler.clone(),
+            LinkOptions::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Connect, wait for the registration and for the Muse's name.
+    async fn registered(&self, handler: &Arc<TestHandler>) -> LinkSession {
+        let session = self.link(handler, 0).await;
+        session.wait_registered(REQ_TIMEOUT).await.unwrap();
+        wait_for_name(&session).await;
+        session
+    }
+}
+
+async fn wait_for_name(session: &LinkSession) {
+    for _ in 0..100 {
+        if session.muse_name().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the Muse's name was not read");
+}
+
+async fn outcome_of(session: &LinkSession) -> link::Outcome {
+    tokio::time::timeout(REQ_TIMEOUT, session.wait())
+        .await
+        .expect("the link did not end")
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_registers_reads_the_name_and_dispatches_invokes() {
+    let vm = spawn_vm("link_session").await;
+    let handler = Arc::new(TestHandler::default());
+    let session = vm.link(&handler, 0).await;
+    session.wait_registered(REQ_TIMEOUT).await.unwrap();
+    assert_eq!(outcome_of(&session).await, link::Outcome::Unpaired);
+    assert_eq!(session.muse_name().as_deref(), Some("Muse of Tests"));
+    // The handler saw exactly what the SDK passes it, and never the guide, the
+    // non-string command or the invoke without an id.
+    let mut calls = handler.calls.lock().unwrap().clone();
+    calls.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        calls,
+        vec![
+            ("fixture.invalid".into(), json!({}), None),
+            ("fixture.panic".into(), json!({"secret": "hunter2"}), None),
+            (
+                "system.run".into(),
+                json!({"argv": ["true"], "text": "h\u{e9}llo \u{1F600}"}),
+                Some(5000)
+            ),
+        ]
+    );
+    assert!(session.connection().is_closed());
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_runs_at_most_four_invokes_at_once() {
+    let vm = spawn_vm("link_invoke_cap").await;
+    let handler = Arc::new(TestHandler::default());
+    let session = vm.link(&handler, 0).await;
+    assert_eq!(outcome_of(&session).await, link::Outcome::Unpaired);
+    assert_eq!(handler.max_in_flight.load(Ordering::SeqCst), 4);
+    assert_eq!(handler.calls.lock().unwrap().len(), 6);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_handles_the_largest_messages() {
+    let vm = spawn_vm("link_big").await;
+    let handler = Arc::new(TestHandler::default());
+    let session = vm.link(&handler, 100_000).await;
+    session.wait_registered(REQ_TIMEOUT).await.unwrap();
+    assert_eq!(outcome_of(&session).await, link::Outcome::Unpaired);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_rejected_register_is_forbidden() {
+    let vm = spawn_vm("link_rejected").await;
+    let session = vm.link(&Arc::new(TestHandler::default()), 0).await;
+    assert_eq!(
+        session.wait_registered(REQ_TIMEOUT).await,
+        Err(LinkError::RegistrationRejected)
+    );
+    assert_eq!(outcome_of(&session).await, link::Outcome::Forbidden);
+    assert_eq!(session.muse_name(), None);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_control_403_is_forbidden() {
+    let vm = spawn_vm("link_control_403").await;
+    let session = vm.link(&Arc::new(TestHandler::default()), 0).await;
+    assert_eq!(outcome_of(&session).await, link::Outcome::Forbidden);
+    assert_eq!(
+        session.wait_registered(REQ_TIMEOUT).await,
+        Err(LinkError::EndedBeforeRegistration)
+    );
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_upgrade_refusals_map_to_outcomes() {
+    for (scenario, want) in [
+        ("auth_401", link::Outcome::AuthRejected),
+        ("auth_403", link::Outcome::Forbidden),
+        ("redirect_cross_origin", link::Outcome::Closed),
+    ] {
+        let vm = spawn_vm(scenario).await;
+        let err = LinkSession::connect(
+            &vm.endpoint(),
+            TOKEN,
+            ConnectOptions::default(),
+            test_device(0),
+            Arc::new(TestHandler::default()),
+            LinkOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.outcome(), want, "{scenario}");
+        vm.finish().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_stop_ends_stopped() {
+    let vm = spawn_vm("link_stop").await;
+    let session = vm.registered(&Arc::new(TestHandler::default())).await;
+    assert_eq!(session.stop().await, link::Outcome::Stopped);
+    // Requests on an ended session fail without touching the network.
+    assert_eq!(
+        session.send_chat("hi", None, "text", None).await,
+        Err(LinkError::NotConnected)
+    );
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_dropping_the_session_stops_it() {
+    let vm = spawn_vm("link_stop").await;
+    let session = vm.registered(&Arc::new(TestHandler::default())).await;
+    drop(session);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_unpaired_event() {
+    let vm = spawn_vm("link_unpaired").await;
+    let session = vm.link(&Arc::new(TestHandler::default()), 0).await;
+    assert_eq!(outcome_of(&session).await, link::Outcome::Unpaired);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_a_failed_name_lookup_leaves_no_name() {
+    let vm = spawn_vm("link_no_name").await;
+    let session = vm.link(&Arc::new(TestHandler::default()), 0).await;
+    session.wait_registered(REQ_TIMEOUT).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(session.muse_name(), None);
+    assert!(!session.connection().is_closed());
+    assert_eq!(session.stop().await, link::Outcome::Stopped);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_websocket_close_and_stream_reset_are_closed() {
+    for scenario in ["link_closed_ws", "link_closed_reset"] {
+        let vm = spawn_vm(scenario).await;
+        let session = vm.link(&Arc::new(TestHandler::default()), 0).await;
+        assert_eq!(
+            outcome_of(&session).await,
+            link::Outcome::Closed,
+            "{scenario}"
+        );
+        vm.finish().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_chat_and_voice_requests_match_the_sdk() {
+    let vm = spawn_vm("link_chat").await;
+    let session = vm.registered(&Arc::new(TestHandler::default())).await;
+    let accepted = link::Reply {
+        ok: true,
+        status: 200,
+        response: json!({"accepted": true}),
+    };
+    let hint = Some("mcu-wearable");
+
+    // test_spoken_turns: the device hint applies only to the turn that asks.
+    for device in [hint, None, None] {
+        let r = session
+            .send_chat("Hello", Some("side-chat"), "text", device)
+            .await
+            .unwrap();
+        assert_eq!(r, accepted);
+    }
+    for device in [hint, None, None] {
+        let r = session
+            .send_voice(
+                b"WAV",
+                Some("side-chat"),
+                "Describe the sound.",
+                Some("text"),
+                device,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r, accepted);
+    }
+    // A reply for a spoken answer, a voice note with its instructions, blank messages.
+    assert!(
+        session
+            .send_chat("Hello", None, "voice", None)
+            .await
+            .unwrap()
+            .ok
+    );
+    let r = session
+        .send_voice(
+            b"WAV",
+            Some("existing-chat"),
+            "Use concise robot replies.",
+            Some("voice"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(r.ok);
+    for message in ["  \n", ""] {
+        assert!(
+            session
+                .send_voice(b"WAV", None, message, None, None)
+                .await
+                .unwrap()
+                .ok
+        );
+    }
+    // A refused request, and one accepted without an acknowledgement.
+    let refused = session
+        .send_chat("refused", None, "text", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (refused.ok, refused.status, link::acknowledgement(&refused)),
+        (false, 500, Err(LinkError::Rejected { status: Some(500) }))
+    );
+    let silent = session
+        .send_chat("silent", None, "text", None)
+        .await
+        .unwrap();
+    assert!(silent.ok);
+    assert_eq!(
+        link::acknowledgement(&silent),
+        Err(LinkError::NoAcknowledgement)
+    );
+    // A 100 KB voice note goes up in parts.
+    let r = session
+        .send_voice(&pattern(100_000), None, "", Some("voice"), None)
+        .await
+        .unwrap();
+    assert_eq!(link::acknowledgement(&r).unwrap()["message_id"], "m-2");
+
+    // Local limits, checked before anything is sent.
+    assert_eq!(
+        session.send_voice(&[], None, "", None, None).await,
+        Err(LinkError::VoiceSize)
+    );
+    let too_big = vec![0u8; 2 * 1024 * 1024 + 1];
+    assert_eq!(
+        session.send_voice(&too_big, None, "", None, None).await,
+        Err(LinkError::VoiceSize)
+    );
+    assert_eq!(session.stop().await, link::Outcome::Stopped);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_side_chat_lookup() {
+    let vm = spawn_vm("link_side_chat").await;
+    let session = vm.registered(&Arc::new(TestHandler::default())).await;
+    let chat = session.open_side_chat("side-1").await.unwrap();
+    assert_eq!((chat.session_id.as_str(), chat.exists), ("side-1", true));
+    assert!(!session.open_side_chat("side-2").await.unwrap().exists);
+    assert_eq!(
+        session.open_side_chat("side-3").await.unwrap_err(),
+        LinkError::Http {
+            status: 500,
+            path: "/chat/subscribe".into()
+        }
+    );
+    assert_eq!(session.stop().await, link::Outcome::Stopped);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_subscribe_yields_only_events() {
+    let vm = spawn_vm("link_subscribe").await;
+    let session = vm.registered(&Arc::new(TestHandler::default())).await;
+    assert!(!session.is_chat_subscribed());
+    let mut sub = session.subscribe_chat(Some("dot-chat")).await.unwrap();
+    assert!(session.is_chat_subscribed());
+    let mut events = Vec::new();
+    while let Some(e) = sub.next_event().await.unwrap() {
+        events.push(e);
+    }
+    let seqs: Vec<_> = events.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+    assert_eq!(seqs, [1, 2, 3]);
+    assert_eq!(events[1]["text"], "h\u{e9}llo");
+    assert_eq!(events[2]["event"], "message.assistant");
+    drop(sub);
+    assert!(!session.is_chat_subscribed());
+
+    assert_eq!(
+        session.subscribe_chat(None).await.err(),
+        Some(LinkError::Http {
+            status: 503,
+            path: "/chat/subscribe".into()
+        })
+    );
+
+    let mut sub = session.subscribe_chat(Some("big")).await.unwrap();
+    assert_eq!(sub.next_event().await.unwrap().unwrap()["seq"], 9);
+    assert_eq!(
+        tokio::time::timeout(REQ_TIMEOUT, sub.next_event())
+            .await
+            .unwrap(),
+        Err(LinkError::ChatEventTooLarge)
+    );
+    drop(sub);
+    assert_eq!(session.stop().await, link::Outcome::Stopped);
+    vm.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "conformance: needs MUSE_SDK_PATH and uv; run with --ignored"]
+async fn link_tts_streams_with_and_without_fallback() {
+    let vm = spawn_vm("link_tts").await;
+    let session = vm.registered(&Arc::new(TestHandler::default())).await;
+
+    let mut audio = Vec::new();
+    let mut s = session.stream_tts("m 1").await.unwrap(); // 404, then the fallback
+    while let Some(c) = s.next_chunk().await.unwrap() {
+        assert!(c.len() <= 16 * 1024);
+        audio.extend(c);
+    }
+    assert_eq!(Sha256::digest(&audio), Sha256::digest(pattern(63_005)));
+
+    let mut audio = Vec::new();
+    let mut s = session.stream_tts("a/b?c=\u{e9}-_.!~*'()").await.unwrap();
+    while let Some(c) = s.next_chunk().await.unwrap() {
+        audio.extend(c);
+    }
+    assert_eq!(audio, pattern(20_000));
+
+    assert_eq!(
+        session.stream_tts("x").await.err(),
+        Some(LinkError::Http {
+            status: 500,
+            path: "/api/voice/tts-stream".into()
+        })
+    );
+    assert_eq!(
+        session.stream_tts("y").await.err(),
+        Some(LinkError::Http {
+            status: 404,
+            path: "/voice/tts-stream".into()
+        })
+    );
+    let mut s = session.stream_tts("z").await.unwrap();
+    assert_eq!(s.next_chunk().await.unwrap().unwrap().len(), 3000);
+    drop(s); // cancels the unfinished response
+    assert_eq!(session.stop().await, link::Outcome::Stopped);
     vm.finish().await;
 }

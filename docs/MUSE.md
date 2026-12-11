@@ -58,7 +58,7 @@ Output is deterministic: CI (`muse-conformance`) regenerates every `gen_*.py` in
 
 ## Conformance tests
 
-`tests/muse_conformance.rs` drives the Rust `connection` module against `tools/muse-fakevm/fakevm.py`, a standalone fake Muse VM built from the SDK's own test double (real Noise responder, framing and envelope code) behind a real `websockets` server on `127.0.0.1`. Each test starts the VM for one scenario, runs the Rust client through it over `ws://` (plain `ws://` exists only via `Endpoint::insecure_ws`; production uses `wss://`), and requires both sides to succeed. The VM prints `FAKEVM_PORT=<port>`, asserts what it receives, and exits non-zero with a message on any failure.
+`tests/muse_conformance.rs` drives the Rust `connection` and `link` modules against `tools/muse-fakevm/fakevm.py`, a standalone fake Muse VM built from the SDK's own test double (real Noise responder, framing and envelope code) behind a real `websockets` server on `127.0.0.1`. Each test starts the VM for one scenario, runs the Rust client through it over `ws://` (plain `ws://` exists only via `Endpoint::insecure_ws`; production uses `wss://`), and requires both sides to succeed. The VM prints `FAKEVM_PORT=<port>`, asserts what it receives, and exits non-zero with a message on any failure.
 
 The tests are `#[ignore]`d because they need the SDK checkout and Python. Run them with:
 
@@ -78,6 +78,13 @@ Python is `uv run --no-project --with websockets --with cryptography python`; se
 | `subscribe` | Streaming `POST /chat/subscribe`: NDJSON events fragmented across chunks, CRLF, malformed and non-event lines, an unterminated last event; a 404 for an unknown chat |
 | `resets` | Server-initiated reset of a stream; client drop of an unfinished stream; explicit client reset; client timeout reset; server reset of a buffered request (no reply reset) |
 | `tts_fallback` | `GET /api/voice/tts-stream` answered 404, then the fallback `/voice/tts-stream` streamed in several chunks |
+| `link_session` | `LinkSession` end to end: `link.register` params byte-for-byte as the SDK builds them (with `device.guide`), `GET /api/gadget/me` and the Muse's name, a keepalive, `device.guide` answered locally from a split message, a command with params and `timeout_ms`, a non-string command, a panicking handler and a non-object result (both `command failed`, no details), an invoke without an id (ignored), `node.unpaired` |
+| `link_invoke_cap` | Six slow invokes: at most four run at once (observed from the VM's side by result timing, and by the handler) |
+| `link_big` | A 100 KB `link.register` sent in parts, an invoke of exactly the 4 MiB inbound cap, a result over the 256 KiB budget turned into `command failed` |
+| `link_rejected`, `link_control_403` | Rejected register is `Forbidden` and never ready; a 403 on the control stream is `Forbidden` |
+| `link_stop`, `link_unpaired`, `link_no_name`, `link_closed_ws`, `link_closed_reset` | `Stopped` (also when the last handle is dropped), `Unpaired`, a failed name lookup leaves no name, WebSocket close and stream reset are `Closed`; each ends with a reset of the control stream |
+| `link_chat` | `send_chat` and `send_voice` bodies for every combination in the SDK's `test_spoken_turns.py` and `test_link_client.py` (device hint per turn, text item before audio, blank message, modality), headers, a refused and an unacknowledged reply, a 100 KB voice note uploaded in parts |
+| `link_side_chat`, `link_subscribe`, `link_tts` | Side chat lookup 200/404/500 (the unread stream is cancelled); chat events split across chunks with non-event lines dropped, a refused subscription, a 256 KiB event limit that cancels; TTS with and without the 404 fallback, URI-quoted ids, HTTP errors, cancel when the consumer stops |
 | `auth_401`, `auth_403` | Upgrade refused: distinct auth-rejected and forbidden outcomes |
 | `redirect_same_origin`, `redirect_cross_origin` | A same-origin 302 is followed; a cross-origin one is refused and the bearer never leaves |
 
