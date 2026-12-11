@@ -1,13 +1,12 @@
 [package]
 name = "dotdot-bridge"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a Wi-Fi voice satellite for ChatGPT Dot or any open voice AI stack"
+description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a standalone Muse gadget or Wi-Fi voice satellite for open voice AI stacks"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/buddyh/dotdot"
-homepage = "https://github.com/buddyh/dotdot"
+repository = "https://github.com/dsenginr/echo-assistant"
 keywords = ["echo-dot", "postmarketos", "voice-assistant", "pipewire", "wake-word"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
