@@ -13,6 +13,7 @@ use dotdot_bridge::bridge::doctor::run_doctor;
 use dotdot_bridge::bridge::init::run_init;
 use dotdot_bridge::bridge::server::BridgeServer;
 use dotdot_bridge::bridge::service::run_install_service;
+use dotdot_bridge::bridge::standalone::run_standalone;
 use dotdot_bridge::config::{AppConfig, resolve_dotenv_path};
 use dotdot_bridge::satellite::{run_satellite_check, run_satellite_daemon};
 
@@ -81,6 +82,19 @@ enum Commands {
         #[arg(long)]
         dotenv: Option<PathBuf>,
     },
+    /// Run bridge and satellite together in one process (standalone Echo Dot).
+    ///
+    /// The bridge binds an ephemeral 127.0.0.1 port with a random per-process token;
+    /// `bridge.host`, `bridge.port` and `DOTDOT_TOKEN` are not used.
+    Run {
+        #[arg(long, default_value = "/var/lib/dotdot/config.local.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        dotenv: Option<PathBuf>,
+        /// Optional log file path (recommend /tmp/dotdot.log on Echo Dot).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+    },
     /// Install and enable the host systemd --user bridge service.
     InstallService {
         #[arg(long, default_value = "config.local.toml")]
@@ -108,6 +122,9 @@ enum SatelliteCommands {
         /// Exit non-zero if any required hardware or auth check is MISSING.
         #[arg(long)]
         strict: bool,
+        /// Standalone (`dotdot run`) mode: no DOTDOT_TOKEN is required.
+        #[arg(long)]
+        standalone: bool,
     },
     /// Run the Echo Dot satellite daemon.
     Run {
@@ -151,7 +168,8 @@ async fn main() -> ExitCode {
     let log_file = match &cli.command {
         Commands::Satellite {
             command: SatelliteCommands::Run { log_file, .. },
-        } => log_file.as_deref(),
+        }
+        | Commands::Run { log_file, .. } => log_file.as_deref(),
         _ => None,
     };
 
@@ -241,6 +259,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             server.run().await?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Run {
+            config,
+            dotenv,
+            log_file: _,
+        } => {
+            let cfg = AppConfig::load(&config)?;
+            let dotenv_path = resolve_dotenv_path(&config, dotenv.as_deref());
+            run_standalone(cfg, dotenv_path.as_deref()).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::InstallService {
             config,
             dotenv,
@@ -258,10 +286,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 config,
                 dotenv,
                 strict,
+                standalone,
             } => {
                 let cfg = AppConfig::load(&config)?;
                 let dotenv_path = resolve_dotenv_path(&config, dotenv.as_deref());
-                let code = run_satellite_check(&cfg, dotenv_path.as_deref(), strict)?;
+                let code = run_satellite_check(&cfg, dotenv_path.as_deref(), strict, standalone)?;
                 Ok(if code == 0 {
                     ExitCode::SUCCESS
                 } else {
