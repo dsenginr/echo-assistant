@@ -1574,7 +1574,10 @@ mod tests {
         );
 
         // Send one 960-sample 24 kHz uplink frame -> forwarded as input_audio_buffer.append.
-        uplink_tx.send(vec![0x55u8; VOICE_FRAME_BYTES]).await.unwrap();
+        uplink_tx
+            .send(vec![0x55u8; VOICE_FRAME_BYTES])
+            .await
+            .unwrap();
         tokio::task::yield_now().await;
         assert!(
             stream

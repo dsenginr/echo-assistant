@@ -652,10 +652,6 @@ impl LinkSession {
     }
 
     /// Wait until the link ends and say how.
-    pub fn node_id(&self) -> &str {
-        &self.inner.node_id
-    }
-
     pub async fn wait(&self) -> Outcome {
         let mut rx = self.inner.outcome.clone();
         loop {
