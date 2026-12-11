@@ -100,13 +100,18 @@ pub enum SessionState {
     Idle,
     Connecting,
     Listening,
+    /// Utterance captured; waiting on the backend (STT / LLM) before speaking.
+    Thinking,
     Speaking,
     Error,
 }
 
 impl SessionState {
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Connecting | Self::Listening | Self::Speaking)
+        matches!(
+            self,
+            Self::Connecting | Self::Listening | Self::Thinking | Self::Speaking
+        )
     }
 
     pub fn as_str(self) -> &'static str {
@@ -114,6 +119,7 @@ impl SessionState {
             Self::Idle => "idle",
             Self::Connecting => "connecting",
             Self::Listening => "listening",
+            Self::Thinking => "thinking",
             Self::Speaking => "speaking",
             Self::Error => "error",
         }
@@ -228,6 +234,25 @@ mod tests {
         let raw = msg.to_json().unwrap();
         assert!(raw.contains("\"type\":\"trigger\""));
         assert_eq!(ControlMessage::from_json(&raw).unwrap(), msg);
+    }
+
+    #[test]
+    fn thinking_state_serde_roundtrip() {
+        let raw = serde_json::to_string(&SessionState::Thinking).unwrap();
+        assert_eq!(raw, "\"thinking\"");
+        assert_eq!(
+            serde_json::from_str::<SessionState>(&raw).unwrap(),
+            SessionState::Thinking
+        );
+        assert_eq!(SessionState::Thinking.as_str(), "thinking");
+        assert!(SessionState::Thinking.is_active());
+        let msg = ControlMessage::State {
+            state: SessionState::Thinking,
+            reason: None,
+        };
+        let json = msg.to_json().unwrap();
+        assert!(json.contains("\"state\":\"thinking\""));
+        assert_eq!(ControlMessage::from_json(&json).unwrap(), msg);
     }
 
     #[test]

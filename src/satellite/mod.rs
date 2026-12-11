@@ -29,6 +29,7 @@ pub fn run_satellite_check(
     config: &AppConfig,
     dotenv_path: Option<&Path>,
     strict: bool,
+    standalone: bool,
 ) -> Result<i32> {
     let sat = &config.satellite;
     let mut rows: Vec<(&str, &str, String)> = Vec::new();
@@ -45,13 +46,21 @@ pub fn run_satellite_check(
     rows.push(("device_id", "OK", sat.device_id.clone()));
     rows.push(("bridge_url", "OK", sat.bridge_url.clone()));
 
-    match config.resolve_satellite_token(dotenv_path) {
-        Ok(_) => rows.push(("auth_token", "OK", format!("env:{}", sat.auth_token_env))),
-        Err(_) => rows.push((
+    if standalone {
+        rows.push((
             "auth_token",
-            "MISSING",
-            format!("env:{} not set", sat.auth_token_env),
-        )),
+            "OK",
+            "ephemeral per-process token (dotdot run)".to_string(),
+        ));
+    } else {
+        match config.resolve_satellite_token(dotenv_path) {
+            Ok(_) => rows.push(("auth_token", "OK", format!("env:{}", sat.auth_token_env))),
+            Err(_) => rows.push((
+                "auth_token",
+                "MISSING",
+                format!("env:{} not set", sat.auth_token_env),
+            )),
+        }
     }
 
     for (name, path) in [
