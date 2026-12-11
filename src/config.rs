@@ -31,6 +31,7 @@ pub enum BackendKind {
     #[default]
     ChatgptDotCall,
     ModularPipeline,
+    Loopback,
 }
 
 impl BackendKind {
@@ -38,6 +39,7 @@ impl BackendKind {
         match self {
             Self::ChatgptDotCall => "chatgpt-dot-call",
             Self::ModularPipeline => "modular-pipeline",
+            Self::Loopback => "loopback",
         }
     }
 }
@@ -203,11 +205,109 @@ impl Default for ModularPipelineConfig {
     }
 }
 
+/// Debug backend: plays each captured utterance back to the speaker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoopbackConfig {
+    pub vad_rms_threshold: f64,
+    pub vad_silence_ms: u64,
+    pub max_utterance_sec: f64,
+}
+
+impl Default for LoopbackConfig {
+    fn default() -> Self {
+        let mp = ModularPipelineConfig::default();
+        Self {
+            vad_rms_threshold: mp.vad_rms_threshold,
+            vad_silence_ms: mp.vad_silence_ms,
+            max_utterance_sec: mp.max_utterance_sec,
+        }
+    }
+}
+
+/// Which Muse chat the Dot talks in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MuseChat {
+    /// A chat of its own (the id lives in `dot.json`), so the Dot's traffic
+    /// stays out of the main chat.
+    #[default]
+    Dedicated,
+    /// The account's main chat.
+    Main,
+}
+
+impl MuseChat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dedicated => "dedicated",
+            Self::Main => "main",
+        }
+    }
+}
+
+/// The Muse link (`dotdot muse ...`; the voice backend itself is M5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MuseConfig {
+    /// Directory of `identity.json`, `pairing.json` and `dot.json`.
+    pub state_dir: String,
+    /// Environment variable (or `.env` entry) holding the SDK token.
+    pub sdk_token_env: String,
+    pub display_name: String,
+    pub model_id: String,
+    pub model_name: String,
+    pub chat: MuseChat,
+}
+
+impl Default for MuseConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: crate::muse::state::DEFAULT_STATE_DIR.to_string(),
+            sdk_token_env: "MUSE_SDK_TOKEN".to_string(),
+            display_name: crate::muse::service::DEFAULT_DISPLAY_NAME.to_string(),
+            model_id: crate::muse::service::DEFAULT_MODEL_ID.to_string(),
+            model_name: crate::muse::service::DEFAULT_MODEL_NAME.to_string(),
+            chat: MuseChat::Dedicated,
+        }
+    }
+}
+
+impl MuseConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |what: &str| ConfigError::Validation(format!("backends.muse.{what}"));
+        if self.state_dir.trim().is_empty() {
+            return Err(bad("state_dir must not be empty"));
+        }
+        if self.sdk_token_env.trim().is_empty() {
+            return Err(bad("sdk_token_env must not be empty"));
+        }
+        if self.display_name.trim().is_empty() {
+            return Err(bad("display_name must not be empty"));
+        }
+        crate::muse::link::check_model(&self.model_id, &self.model_name, None)
+            .map_err(|e| ConfigError::Validation(format!("backends.muse: {e}")))?;
+        Ok(())
+    }
+
+    /// `state_dir` with `~/` expanded.
+    pub fn state_path(&self) -> PathBuf {
+        expand_tilde(&self.state_dir)
+    }
+
+    /// The SDK token, if one is configured (`None` when it is not set).
+    pub fn resolve_sdk_token(&self, dotenv_path: Option<&Path>) -> Option<String> {
+        resolve_optional_secret(&self.sdk_token_env, dotenv_path)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BackendsConfig {
     pub chatgpt_dot_call: ChatGptDotCallConfig,
     pub modular_pipeline: ModularPipelineConfig,
+    pub loopback: LoopbackConfig,
+    pub muse: MuseConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,9 +360,30 @@ impl Default for SatelliteConfig {
     }
 }
 
+/// How `dotdot deploy` provisions the Dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeployMode {
+    /// Satellite only; the bridge runs on another host (`dotdot-satellite` service).
+    #[default]
+    Satellite,
+    /// Everything on the Dot via `dotdot run` (`dotdot` service).
+    Standalone,
+}
+
+impl DeployMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Satellite => "satellite",
+            Self::Standalone => "standalone",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeployConfig {
+    pub mode: DeployMode,
     pub ssh_host: String,
     pub remote_dir: String,
     pub satellite_binary_path: String,
@@ -272,6 +393,7 @@ pub struct DeployConfig {
 impl Default for DeployConfig {
     fn default() -> Self {
         Self {
+            mode: DeployMode::Satellite,
             ssh_host: "biscuit".to_string(),
             remote_dir: "/var/lib/dotdot".to_string(),
             satellite_binary_path: String::new(),
@@ -335,6 +457,7 @@ impl AppConfig {
                 "pipewire.frame_ms must evenly divide 1000 (e.g. 20)".into(),
             ));
         }
+        self.backends.muse.validate()?;
         validate_url(
             &self.backends.chatgpt_dot_call.url,
             &["http", "https"],
@@ -505,6 +628,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_loopback_backend_and_deploy_mode() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(
+            &p,
+            "[bridge]\nbackend = \"loopback\"\n[backends.loopback]\nvad_silence_ms = 500\n[deploy]\nmode = \"standalone\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&p).unwrap();
+        assert_eq!(cfg.bridge.backend, BackendKind::Loopback);
+        assert_eq!(cfg.bridge.backend.as_str(), "loopback");
+        assert_eq!(cfg.backends.loopback.vad_silence_ms, 500);
+        assert_eq!(cfg.backends.loopback.vad_rms_threshold, 450.0);
+        assert_eq!(cfg.deploy.mode, DeployMode::Standalone);
+        assert_eq!(AppConfig::default().deploy.mode, DeployMode::Satellite);
+    }
+
+    #[test]
     fn rejects_unknown_keys_and_invalid_threshold() {
         let dir = tempdir().unwrap();
         let bad = dir.path().join("bad.toml");
@@ -514,6 +655,68 @@ mod tests {
         let bad_thresh = dir.path().join("bad_thresh.toml");
         std::fs::write(&bad_thresh, "[satellite]\nwake_word_threshold = 1.5\n").unwrap();
         assert!(AppConfig::load(&bad_thresh).is_err());
+    }
+
+    #[test]
+    fn muse_config_defaults_and_overrides() {
+        let cfg = AppConfig::default();
+        let m = &cfg.backends.muse;
+        assert_eq!(m.state_dir, "/var/lib/dotdot/muse");
+        assert_eq!(m.sdk_token_env, "MUSE_SDK_TOKEN");
+        assert_eq!(m.model_id, "dotdot-echo-dot-2");
+        assert_eq!(m.model_name, "Echo Dot (2nd gen) running dotdot");
+        assert_eq!(m.chat, MuseChat::Dedicated);
+        assert!(cfg.validate().is_ok());
+
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(
+            &p,
+            "[backends.muse]\nstate_dir = \"/tmp/muse\"\nchat = \"main\"\ndisplay_name = \"Kitchen\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&p).unwrap();
+        assert_eq!(cfg.backends.muse.chat, MuseChat::Main);
+        assert_eq!(cfg.backends.muse.state_path(), PathBuf::from("/tmp/muse"));
+        assert_eq!(cfg.backends.muse.display_name, "Kitchen");
+    }
+
+    #[test]
+    fn muse_config_rejects_unknown_keys_and_models_muse_would_refuse() {
+        let dir = tempdir().unwrap();
+        for (i, body) in [
+            "[backends.muse]\nnope = 1\n",
+            "[backends.muse]\nchat = \"elsewhere\"\n",
+            "[backends.muse]\nmodel_id = \"has space\"\n",
+            "[backends.muse]\nmodel_id = \"muse-thing\"\n",
+            "[backends.muse]\nmodel_name = \"say \\\"hi\\\"\"\n",
+            "[backends.muse]\nstate_dir = \"\"\n",
+            "[backends.muse]\ndisplay_name = \" \"\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = dir.path().join(format!("bad{i}.toml"));
+            std::fs::write(&p, body).unwrap();
+            assert!(AppConfig::load(&p).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn muse_sdk_token_comes_from_the_dotenv_and_stays_optional() {
+        let dir = tempdir().unwrap();
+        let env_path = dir.path().join(".env");
+        std::fs::write(&env_path, "MUSE_SDK_TOKEN=\"mgst_abc\"\n").unwrap();
+        let m = MuseConfig {
+            sdk_token_env: "DOTDOT_TEST_MUSE_TOKEN_UNSET".into(),
+            ..MuseConfig::default()
+        };
+        assert_eq!(m.resolve_sdk_token(Some(&env_path)), None);
+        let m = MuseConfig::default();
+        assert_eq!(
+            m.resolve_sdk_token(Some(&env_path)).as_deref(),
+            Some("mgst_abc")
+        );
     }
 
     #[test]

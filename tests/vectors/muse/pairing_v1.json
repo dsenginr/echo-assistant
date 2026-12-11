@@ -1,0 +1,785 @@
+{
+ "sdk_commit": "32258a9ad96e25523be1d6b36817df13ce5606a6",
+ "note": "Built from the SDK's public synthetic community_app_v5 keys; the SDK token is throwaway text.",
+ "timeouts": {
+  "client_finished_s": 60,
+  "confirmed_s": 120,
+  "provisioning_s": 120
+ },
+ "b64url_decode": [
+  {
+   "input": "",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "a",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "ab",
+   "max_chars": 4096,
+   "hex": "69"
+  },
+  {
+   "input": "abc",
+   "max_chars": 4096,
+   "hex": "69b7"
+  },
+  {
+   "input": "abcd",
+   "max_chars": 4096,
+   "hex": "69b71d"
+  },
+  {
+   "input": "abcde",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "abcde",
+   "max_chars": 4,
+   "hex": null
+  },
+  {
+   "input": "abcd",
+   "max_chars": 4,
+   "hex": "69b71d"
+  },
+  {
+   "input": "ab=c",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "ab=",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "ab==",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "ab+c",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "ab/c",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "a b",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "-_8",
+   "max_chars": 4096,
+   "hex": "fbff"
+  },
+  {
+   "input": "-_8=",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "AA",
+   "max_chars": 4096,
+   "hex": "00"
+  },
+  {
+   "input": "AB",
+   "max_chars": 4096,
+   "hex": "00"
+  },
+  {
+   "input": "AQ",
+   "max_chars": 4096,
+   "hex": "01"
+  },
+  {
+   "input": "Zg",
+   "max_chars": 4096,
+   "hex": "66"
+  },
+  {
+   "input": "Zm8",
+   "max_chars": 4096,
+   "hex": "666f"
+  },
+  {
+   "input": "Zm9v",
+   "max_chars": 4096,
+   "hex": "666f6f"
+  },
+  {
+   "input": "AAECAwQFBgcICQoLDA0ODw",
+   "max_chars": 4096,
+   "hex": "000102030405060708090a0b0c0d0e0f"
+  },
+  {
+   "input": "\u00e9",
+   "max_chars": 4096,
+   "hex": null
+  },
+  {
+   "input": "ab\n",
+   "max_chars": 4096,
+   "hex": null
+  }
+ ],
+ "parse_counter": [
+  {
+   "input": "0",
+   "value": "0"
+  },
+  {
+   "input": "1",
+   "value": "1"
+  },
+  {
+   "input": "7",
+   "value": "7"
+  },
+  {
+   "input": "01",
+   "value": "1"
+  },
+  {
+   "input": "0001",
+   "value": "1"
+  },
+  {
+   "input": "42",
+   "value": "42"
+  },
+  {
+   "input": "18446744073709551615",
+   "value": "18446744073709551615"
+  },
+  {
+   "input": "18446744073709551616",
+   "value": null
+  },
+  {
+   "input": "-1",
+   "value": null
+  },
+  {
+   "input": "+1",
+   "value": null
+  },
+  {
+   "input": " 1",
+   "value": null
+  },
+  {
+   "input": "1 ",
+   "value": null
+  },
+  {
+   "input": "1.0",
+   "value": null
+  },
+  {
+   "input": "",
+   "value": null
+  },
+  {
+   "input": "0x1",
+   "value": null
+  },
+  {
+   "input": "\u0661",
+   "value": null
+  }
+ ],
+ "transcript_errors": [
+  {
+   "name": "community_app",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": false
+  },
+  {
+   "name": "community_button",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_press",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": false
+  },
+  {
+   "name": "community_epoch1",
+   "params": {
+    "community": true,
+    "auth_epoch": 1,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "community_epoch_negative",
+   "params": {
+    "community": true,
+    "auth_epoch": -1,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "official_app",
+   "params": {
+    "community": false,
+    "auth_epoch": 1,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "official_button",
+   "params": {
+    "community": false,
+    "auth_epoch": 1,
+    "policy": "confirm_press",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": false
+  },
+  {
+   "name": "official_epoch0",
+   "params": {
+    "community": false,
+    "auth_epoch": 0,
+    "policy": "confirm_press",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "official_epoch_negative",
+   "params": {
+    "community": false,
+    "auth_epoch": -3,
+    "policy": "confirm_press",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "unknown_policy",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_never",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_device_id",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_node_id",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_mac",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_firmware",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_mobile_pub",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_device_pub",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "",
+    "mobile_nonce": "c",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_mobile_nonce",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "",
+    "device_nonce": "e"
+   },
+   "error": true
+  },
+  {
+   "name": "empty_device_nonce",
+   "params": {
+    "community": true,
+    "auth_epoch": 0,
+    "policy": "confirm_app",
+    "device_id": "d",
+    "node_id": "n",
+    "mac": "m",
+    "firmware_version": "1",
+    "mobile_pub": "a",
+    "device_pub": "b",
+    "mobile_nonce": "c",
+    "device_nonce": ""
+   },
+   "error": true
+  }
+ ],
+ "hello_cases": [
+  {
+   "name": "valid",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": false,
+   "session_id": "z0eNLGw5mczvD4a1F2ubSQ"
+  },
+  {
+   "name": "version_float",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5.0,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": false,
+   "session_id": "z0eNLGw5mczvD4a1F2ubSQ"
+  },
+  {
+   "name": "version_4",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 4,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "version_string",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": "5",
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "version_true",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": true,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "auth_official",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "fleet_ecdsa_p256_v1",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "policy_press",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_press",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "policy_null",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": null,
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "pub_empty",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "pub_off_curve",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "pub_compressed",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "pub_padded",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU=",
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "pub_number",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": 5,
+    "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "nonce_15",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAAAAAAAAAAAAAAAAAAA"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "nonce_17",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": "AAAAAAAAAAAAAAAAAAAAAAA"
+   },
+   "error": true,
+   "session_id": null
+  },
+  {
+   "name": "nonce_number",
+   "message": {
+    "action": "pairing_client_hello",
+    "version": 5,
+    "pairing_auth": "none",
+    "pairing_policy": "confirm_app",
+    "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+    "mobile_nonce": 7
+   },
+   "error": true,
+   "session_id": null
+  }
+ ],
+ "session": {
+  "sdk_token": "mgst_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE",
+  "session_id": "z0eNLGw5mczvD4a1F2ubSQ",
+  "transcript_hash": "18Rs196tzddPGuj18pZ8rWObWYpwoDUIwocjnUASj_0"
+ },
+ "mobile_records": [
+  {
+   "counter": 0,
+   "plaintext": "{\"action\":\"pairing_client_finished\"}",
+   "ciphertext": "uwNX3KEkix5T6nWce3s2SKPPh-5E31x-UIHFSK6MpMUg562B",
+   "tag": "zT4kU6XK-rM7rvt3VEITLg"
+  },
+  {
+   "counter": 1,
+   "plaintext": "{\"action\":\"wifi_scan\"}",
+   "ciphertext": "Ri5hd-IbWiYmyHr1DW3SD5ElPKYm7Q",
+   "tag": "XQyKsid2HdcN8AW5fClejg"
+  },
+  {
+   "counter": 2,
+   "plaintext": "{\"action\":\"provision_v2\",\"ssid\":\"Caf\u00e9\",\"password\":\"\",\"access_token\":\"a\",\"refresh_token\":\"r\",\"token_type\":\"device\"}",
+   "ciphertext": "_Pk_WevWbo-OHXaGISH0PwSplfjJqjk1CqnKfvO3SpwLfFEb_3p7EkfipYaVtH8DRAl4HQpKhejEjgsnS_SBQGtHRFjvKysk9yyegZXMLnQFc3ql1zxCFS_-nnVJrghnaFhGzAX3TIndtnpfbwQpMVggew",
+   "tag": "XYe7jNmMTz-9t454jODr0w"
+  },
+  {
+   "counter": 3,
+   "plaintext": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "ciphertext": "-aIslfcXzR1tt8CLPfJ-JErphP-XgPso2fxicZXUV-QlvGtJnJm28qfC_5roMSil1dNWFEJyrCQWBmOGedeiSs5-F2sHBgUDzGWdqpBYAm-Zj9N9lVDO4eFlSEWbJGs1h6YfrDKpsG-udps_0eIambmFwRATNT1_U-WJQS9ASy6dyY09pgOsa44goM7d9Acld33N8_HpRfjZbXqQNjp5ABFEM4dqBFttx6M6_tbZdaYwepfCEd3JRgjM7RGWCJCDLo4ZkfkAUrk1AXm-4xFW2oa_RH931hrNvJk9wWxSwrWnRD_stjSlkLKj0cHTtX-GHdNtxqbsVn-jRfVzbDtj9Df08yf9YvU8uFGCJNy0x20S536EQqWEg0_M-KHIKsIypU_cAa5FtEZByYDV",
+   "tag": "bCsZ36zTZGh8Cd2U26fh-A"
+  }
+ ],
+ "device_records": [
+  {
+   "status": "pairing_confirmed",
+   "json": null,
+   "counter": "0",
+   "ciphertext": "WNt4_2zd8ms91CQ8WbeYhouHUze1LiQYK9bfsUdGUSVuy_QNsiNAq42x6AnrgFVVrb028U-d5mjfAAXx0Ni70fONM4anI48J5l560SAvQuk8Q6jx_bK3a4nTeosgfh9UoSuvPKBnjA10HAgbzg",
+   "tag": "_j42hLl6X1YyrNL7JKqikg"
+  },
+  {
+   "status": "wifi_connecting",
+   "json": null,
+   "counter": "1",
+   "ciphertext": "Iklsi4V0xefKfrNH9GBn-Dvplv1xuS6_W2wnMFxsoDxGo0GUfdyaLdxY4Ag",
+   "tag": "VpvCG0MUmVjC2iN_Q-eKBQ"
+  },
+  {
+   "status": "wifi_connected",
+   "json": null,
+   "counter": "2",
+   "ciphertext": "OpMT9LL0OL8o3shhCF4BIrVq5MNvGEwHhXtTnVCrycJcwabC8y60zFkJpA",
+   "tag": "uUWTapijTFfzXmruajo4Vw"
+  },
+  {
+   "status": "auth_ok",
+   "json": null,
+   "counter": "3",
+   "ciphertext": "zMMwLKwHyxFZL3x4g602NmDG0efh9XtkWDe7qUFexatBb-lb",
+   "tag": "4PkXolUrBK65VaXX3YxzhQ"
+  },
+  {
+   "status": "",
+   "json": "{\"type\":\"wifi_scan_result\",\"networks\":[{\"ssid\":\"HomeNet\",\"rssi\":-40,\"secure\":false}]}",
+   "counter": "4",
+   "ciphertext": "-OHKgVvzVQ8Fj52TZIHrh9gYnoj0icDaVlY_34SS68oBMMsHINiQsecEgYNPshOSGdQ9IBikrEJwWK5yJ6MZB88aB0etxbIEK1bJ3e6e8IAAgEr26g",
+   "tag": "qZxfEv6vMFDqi9i9Md6ykQ"
+  },
+  {
+   "status": "",
+   "json": "{\"type\":\"wifi_scan_result\",\"networks\":[]}",
+   "counter": "5",
+   "ciphertext": "jcxE6bcrQPpOoT3dqXyDg7XrXge4umsi0uHtRLtXTe47vZExFuDH32o",
+   "tag": "5hDs65_GUqRKuqjgDXv1Zg"
+  },
+  {
+   "status": "",
+   "json": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+   "counter": "6",
+   "ciphertext": "tlxiXIe-Iy0bAj4Y5MYbjhdhjKcfFaI1JNiTOTFw1gJ4v2K9WfFWLOMiDZdlG272f1vWpj5kdrDfh3zFiM0x9kdcI7NPTySRJWLhKKWA_1q75Oo9-EJ4DulQlszerCXq1-2fItdLYM3JVLFUnOAShjww6Eb7mdodFxtUmq-a217-csL1CklffAJchDO86Buk-7cyjrFejnybdSFUPky_dTJVtkpnJoC8KMYyOzM_LH1C8QFPMm7MaD9dTN9Cn0FGsocfKhj24giKyNBYRXrf14W8xunlFHFblf_IgdbMjxdqiwlhy36ym0F_9UFlog-9UVTISS4LCXQcRZSm8xqhAOXzhu0V0GgtsSGSkAzTJKVfg4cBRBnpoXre2IWzj2PnXqQ8dD5MkPEuNuQJo3H3oeUTmMFQJVTUene0rQ0piUVDLnrkv9DVE3FWGXxc7vEw8sMESaEXKNE71iWsZBoG8DTAE_ZyzlkyU-095_GVSe-0_0UIRXEPmAtsF4cdJdl8WrD2FY7ErGebNObeB12h8XPJdU0qzpI7xM5g5LAyQS2xK1UfPBJ56UfH7SHaDkpzm0ZOMdVmXEtHLfAl0V9y0BB_a0gpNchd-WK370aUBajcPm3ps8whnUsO09rseGvi0CMcISdu2an9T7yVHwH_Tn2mAsg",
+   "tag": "xpAkYj4j7UD2OWj-kThgrQ"
+  }
+ ]
+}

@@ -6,7 +6,8 @@
 host = "0.0.0.0"
 port = 8765
 auth_token_env = "DOTDOT_TOKEN"
-# Voice backend: "chatgpt-dot-call" | "modular-pipeline"
+# Voice backend: "chatgpt-dot-call" | "modular-pipeline" | "loopback"
+# ("loopback" is a debug backend that plays each utterance back; needs no cloud service)
 backend = "chatgpt-dot-call"
 idle_timeout_sec = 90
 max_call_duration_sec = 1800
@@ -69,6 +70,22 @@ tts_model = "tts-1"
 tts_voice = "alloy"
 tts_api_key_env = "TTS_API_KEY"
 
+# Debug backend: every captured utterance is echoed back to the speaker.
+[backends.loopback]
+vad_rms_threshold = 450.0
+vad_silence_ms = 900
+max_utterance_sec = 20.0
+
+# Muse link (Meta's Muse Gadget SDK): `dotdot muse status | unpair | ask`.
+# The SDK token (MUSE_SDK_TOKEN) belongs in .env only, never here.
+[backends.muse]
+state_dir = "/var/lib/dotdot/muse"   # identity.json, pairing.json, dot.json (directory mode 700)
+sdk_token_env = "MUSE_SDK_TOKEN"     # name of the variable; the value lives in .env
+display_name = "Echo Dot"
+model_id = "dotdot-echo-dot-2"       # lowercase letters, digits, hyphens; not muse-*/esp-link*
+model_name = "Echo Dot (2nd gen) running dotdot"
+chat = "dedicated"                   # "dedicated" (own chat) | "main"
+
 [satellite]
 device_id = "echo-dot-1"
 # Set this to your Linux bridge host's LAN or Tailscale IP
@@ -92,6 +109,10 @@ wake_word_threads = 2
 play_earcons = true
 
 [deploy]
+# "satellite": deploy only the satellite; the bridge runs on another host (service: dotdot-satellite).
+# "standalone": deploy everything to the Dot and run `dotdot run` (service: dotdot).
+#   Uploads the full config and your .env (mode 0600); DOTDOT_TOKEN is not required.
+mode = "satellite"
 ssh_host = "biscuit-XXXX.local"
 # On Nura, /opt is a tiny ~14 MB persist partition; keep binaries/models under /var/lib/dotdot
 remote_dir = "/var/lib/dotdot"

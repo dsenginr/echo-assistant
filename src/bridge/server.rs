@@ -305,7 +305,10 @@ impl BridgeServer {
                             if state == SessionState::Idle {
                                 tracking.call_active = false;
                                 tracking.call_started_at = None;
-                            } else if state == SessionState::Speaking {
+                            } else if matches!(
+                                state,
+                                SessionState::Speaking | SessionState::Thinking
+                            ) {
                                 tracking.last_activity_at = Instant::now();
                             }
                         }
