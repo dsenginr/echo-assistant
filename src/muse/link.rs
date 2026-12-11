@@ -1051,10 +1051,12 @@ async fn control_loop<H: CommandHandler>(
     stop: &mut watch::Receiver<bool>,
     tasks: &mut JoinSet<()>,
 ) -> Outcome {
-    if send_raw(ctx, &register).await.is_err() {
-        return Outcome::Closed;
+    // A failed send is not the end yet: the read below says why (a refused
+    // control stream is Forbidden, a reset or a closed connection is Closed).
+    match send_raw(ctx, &register).await {
+        Ok(()) => tracing::info!("sent link.register as {}", printable(ctx.device.node_id())),
+        Err(e) => tracing::warn!("could not send link.register: {e}"),
     }
-    tracing::info!("sent link.register as {}", printable(ctx.device.node_id()));
     let mut decoder = ControlMessageDecoder::new();
     let mut registered = false;
     loop {
