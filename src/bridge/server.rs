@@ -186,10 +186,20 @@ impl SharedState {
                 self.start_call_locked(source_label).await;
             }
             TriggerAction::Stop => {
+                let silenced = self.backend.silence_alert().await;
+                if silenced && !is_active {
+                    info!(source = source_label, "Silenced ringing alert");
+                    return;
+                }
                 self.stop_call_locked(format!("trigger_stop:{source_label}"))
                     .await;
             }
             TriggerAction::Toggle => {
+                let silenced = self.backend.silence_alert().await;
+                if silenced && !is_active {
+                    info!(source = source_label, "Silenced ringing alert");
+                    return;
+                }
                 if is_active {
                     self.stop_call_locked(format!("trigger_toggle:{source_label}"))
                         .await;

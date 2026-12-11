@@ -95,7 +95,17 @@ no_speech_timeout_sec = 6.0
 follow_up_sec = 5.0
 still_working_after_sec = 20.0
 max_turn_sec = 90.0
-commands = []                        # allowlisted link.invoke commands (M6)
+commands = [
+  "dot.stop",
+  "dot.get_volume",
+  "dot.set_volume",
+  "dot.timer_start",
+  "dot.timer_list",
+  "dot.timer_cancel",
+  "dot.alarm_set",
+  "dot.alarm_list",
+  "dot.alarm_delete",
+]
 
 [satellite]
 device_id = "echo-dot-1"

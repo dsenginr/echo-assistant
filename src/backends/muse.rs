@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant as StdInstant};
+use std::time::{Duration, Instant as StdInstant, SystemTime};
 
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -36,13 +36,16 @@ use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
 use crate::config::{AppConfig, MuseChat, MuseMode};
 use crate::muse::api::ApiClient;
 use crate::muse::ask::{CLEANUP, ChatPort, EventStream, MAX_TTS_BYTES, Outgoing, REPLY_POLL};
-use crate::muse::link::{self, LinkError, LinkSession, MAX_VOICE_BYTES, Reply as LinkReply};
-use crate::muse::service::{
-    HttpAccount, LinkServe, MuseService, NoCommands, ServiceConfig, StopHandle,
+use crate::muse::commands::{
+    AlertEngine, AlertNotifier, DotCommandHandler, EARCON_ALARM, NuraVolumeControl, SpeechStopper,
+    commands_v2_schema,
 };
+use crate::muse::link::{self, LinkError, LinkSession, MAX_VOICE_BYTES, Reply as LinkReply};
+use crate::muse::service::{HttpAccount, LinkServe, MuseService, ServiceConfig, StopHandle};
 use crate::muse::state::StateStore;
 use crate::muse::turn::{MuseTurn, ReplayScope, ReplyReader, TurnOptions};
 use crate::protocol::SessionState;
+use crate::satellite::hardware::{MuteWatcher, RingController};
 
 /// Earcon emitted when a Muse voice session starts listening.
 pub const EARCON_WAKE: &str = "wake";
@@ -340,18 +343,55 @@ impl MuseSessionPort for LinkSession {
     }
 }
 
-/// Supplies the persistent Muse session and target chat id to `MuseBackend`.
+/// Supplies the persistent Muse session, alerts, and target chat id to `MuseBackend`.
 pub(crate) trait SessionRuntime: Send + Sync {
-    fn start(&self) -> BoxedFuture<'_, Result<(), BackendError>>;
+    fn start(
+        &self,
+        events: mpsc::Sender<BackendEvent>,
+        speech_stopper: Arc<dyn SpeechStopper>,
+    ) -> BoxedFuture<'_, Result<(), BackendError>>;
     fn current_session(&self) -> Option<Arc<dyn MuseSessionPort>>;
     fn resolve_chat_id(&self) -> BoxedFuture<'_, Result<Option<String>, String>>;
+    fn silence_alert(&self) -> BoxedFuture<'_, bool>;
     fn shutdown(&self) -> BoxedFuture<'_, ()>;
+}
+
+struct NuraAlertNotifier {
+    events: mpsc::Sender<BackendEvent>,
+    ring: RingController,
+    mute_watcher: MuteWatcher,
+}
+
+impl AlertNotifier for NuraAlertNotifier {
+    fn ring_tick(&self) -> BoxedFuture<'_, ()> {
+        Box::pin(async {
+            let _ = self
+                .events
+                .send(BackendEvent::Earcon(EARCON_ALARM.to_string()))
+                .await;
+            // Never overwrite Nura's hardware red mute LED while muted.
+            if !self.mute_watcher.read_muted() {
+                let _ = self.ring.set_state(SessionState::Speaking);
+            }
+        })
+    }
+
+    fn ring_clear(&self) -> BoxedFuture<'_, ()> {
+        Box::pin(async {
+            if !self.mute_watcher.read_muted() {
+                let _ = self.ring.clear();
+            }
+        })
+    }
 }
 
 struct LiveRuntimeInner {
     active_rx: Option<watch::Receiver<Option<LinkSession>>>,
     stop: Option<StopHandle>,
     task: Option<JoinHandle<()>>,
+    alerts: Option<Arc<AlertEngine>>,
+    alert_shutdown: Option<watch::Sender<bool>>,
+    alert_task: Option<JoinHandle<()>>,
 }
 
 struct LiveMuseRuntime {
@@ -372,13 +412,20 @@ impl LiveMuseRuntime {
                 active_rx: None,
                 stop: None,
                 task: None,
+                alerts: None,
+                alert_shutdown: None,
+                alert_task: None,
             }),
         }
     }
 }
 
 impl SessionRuntime for LiveMuseRuntime {
-    fn start(&self) -> BoxedFuture<'_, Result<(), BackendError>> {
+    fn start(
+        &self,
+        events: mpsc::Sender<BackendEvent>,
+        speech_stopper: Arc<dyn SpeechStopper>,
+    ) -> BoxedFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             let muse_cfg = &self.config.backends.muse;
             let guide = muse_cfg.resolve_guide().map_err(BackendError::Runtime)?;
@@ -388,6 +435,29 @@ impl SessionRuntime for LiveMuseRuntime {
                 .await
                 .map_err(|e| BackendError::Runtime(format!("Muse identity task failed: {e}")))?
                 .map_err(|e| BackendError::Runtime(format!("Muse identity failed: {e}")))?;
+
+            let notifier: Arc<dyn AlertNotifier> = Arc::new(NuraAlertNotifier {
+                events,
+                ring: RingController::new(&self.config.satellite.ring_control_fifo),
+                mute_watcher: MuteWatcher::new(&self.config.satellite.mute_state_file),
+            });
+            let alert_store = self.store.clone();
+            let alerts = Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    AlertEngine::load(alert_store, notifier, Arc::new(SystemTime::now))
+                })
+                .await
+                .map_err(|e| BackendError::Runtime(format!("Muse alert init failed: {e}")))?,
+            );
+            let (alert_tx, alert_rx) = watch::channel(false);
+            let alert_task = alerts.spawn_scheduler(alert_rx);
+
+            let handler = Arc::new(DotCommandHandler::new(
+                &muse_cfg.commands,
+                Arc::new(NuraVolumeControl::default()),
+                Arc::clone(&alerts),
+                speech_stopper,
+            ));
 
             let api = ApiClient::new()
                 .map_err(|e| BackendError::Runtime(format!("Muse API client init failed: {e}")))?;
@@ -399,14 +469,12 @@ impl SessionRuntime for LiveMuseRuntime {
             svc_cfg.model_id = muse_cfg.model_id.clone();
             svc_cfg.model_name = muse_cfg.model_name.clone();
             svc_cfg.guide = Some(guide);
+            svc_cfg.commands = commands_v2_schema(&muse_cfg.commands);
 
-            let service = MuseService::new(
-                svc_cfg,
-                identity,
-                account,
-                LinkServe::new(Arc::new(NoCommands)),
-            )
-            .map_err(|e| BackendError::Runtime(format!("Muse service config invalid: {e}")))?;
+            let service =
+                MuseService::new(svc_cfg, identity, account, LinkServe::new(handler)).map_err(
+                    |e| BackendError::Runtime(format!("Muse service config invalid: {e}")),
+                )?;
             let active_rx = service.active_session();
             let stop = service.stop_handle();
 
@@ -424,6 +492,13 @@ impl SessionRuntime for LiveMuseRuntime {
             if let Some(prev_task) = guard.task.replace(task) {
                 prev_task.abort();
             }
+            if let Some(prev_alert_tx) = guard.alert_shutdown.replace(alert_tx) {
+                let _ = prev_alert_tx.send(true);
+            }
+            if let Some(prev_alert_task) = guard.alert_task.replace(alert_task) {
+                prev_alert_task.abort();
+            }
+            guard.alerts = Some(alerts);
             guard.active_rx = Some(active_rx);
             Ok(())
         })
@@ -451,13 +526,38 @@ impl SessionRuntime for LiveMuseRuntime {
         })
     }
 
+    fn silence_alert(&self) -> BoxedFuture<'_, bool> {
+        Box::pin(async move {
+            let alerts = {
+                let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                guard.alerts.clone()
+            };
+            match alerts {
+                Some(engine) => engine.silence_ringing().await > 0,
+                None => false,
+            }
+        })
+    }
+
     fn shutdown(&self) -> BoxedFuture<'_, ()> {
         Box::pin(async move {
-            let (stop, task) = {
+            let (stop, task, alert_tx, alert_task) = {
                 let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 guard.active_rx = None;
-                (guard.stop.take(), guard.task.take())
+                guard.alerts = None;
+                (
+                    guard.stop.take(),
+                    guard.task.take(),
+                    guard.alert_shutdown.take(),
+                    guard.alert_task.take(),
+                )
             };
+            if let Some(tx) = alert_tx {
+                let _ = tx.send(true);
+            }
+            if let Some(t) = alert_task {
+                let _ = tokio::time::timeout(Duration::from_secs(1), t).await;
+            }
             if let Some(stop) = stop {
                 stop.stop();
             }
@@ -1265,6 +1365,48 @@ impl MuseBackend {
     }
 }
 
+struct MuseSpeechStopper {
+    state: Arc<Mutex<MuseState>>,
+}
+
+impl SpeechStopper for MuseSpeechStopper {
+    fn stop_speech(&self) -> BoxedFuture<'_, bool> {
+        Box::pin(async move {
+            let (was_active, events, turn_task) = {
+                let mut guard = self.state.lock().await;
+                let was_active = guard.call_active || guard.busy || guard.turn_task.is_some();
+                if !was_active {
+                    return false;
+                }
+                guard.call_gen = guard.call_gen.wrapping_add(1);
+                let turn_task = guard.turn_task.take();
+                if let Some(timer) = guard.listen_timer.take() {
+                    timer.abort();
+                }
+                guard.call_active = false;
+                guard.busy = false;
+                guard.speech_seen = false;
+                guard.vad.reset();
+                (true, guard.events.clone(), turn_task)
+            };
+
+            if let Some(task) = turn_task {
+                task.abort();
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, task).await;
+            }
+            if let Some(tx) = events {
+                let _ = tx
+                    .send(BackendEvent::State {
+                        state: SessionState::Idle,
+                        reason: Some("dot.stop".to_string()),
+                    })
+                    .await;
+            }
+            was_active
+        })
+    }
+}
+
 impl VoiceBackend for MuseBackend {
     fn name(&self) -> &'static str {
         "muse"
@@ -1279,8 +1421,11 @@ impl VoiceBackend for MuseBackend {
                         .to_string(),
                 ));
             }
-            self.state.lock().await.events = Some(events);
-            self.runtime.start().await
+            self.state.lock().await.events = Some(events.clone());
+            let stopper: Arc<dyn SpeechStopper> = Arc::new(MuseSpeechStopper {
+                state: Arc::clone(&self.state),
+            });
+            self.runtime.start(events, stopper).await
         })
     }
 
@@ -1432,6 +1577,10 @@ impl VoiceBackend for MuseBackend {
             }
             Ok(())
         })
+    }
+
+    fn silence_alert(&self) -> BoxFuture<'_, bool> {
+        self.runtime.silence_alert()
     }
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
@@ -1778,6 +1927,8 @@ mod tests {
     struct FakeRuntime {
         port: StdMutex<Option<Arc<FakePort>>>,
         chat_id: Option<String>,
+        ringing: AtomicBool,
+        stopper: StdMutex<Option<Arc<dyn SpeechStopper>>>,
     }
 
     impl FakeRuntime {
@@ -1785,6 +1936,8 @@ mod tests {
             Self {
                 port: StdMutex::new(Some(port)),
                 chat_id: Some("dot-chat-1".to_string()),
+                ringing: AtomicBool::new(false),
+                stopper: StdMutex::new(None),
             }
         }
 
@@ -1792,12 +1945,19 @@ mod tests {
             Self {
                 port: StdMutex::new(None),
                 chat_id: Some("dot-chat-1".to_string()),
+                ringing: AtomicBool::new(false),
+                stopper: StdMutex::new(None),
             }
         }
     }
 
     impl SessionRuntime for FakeRuntime {
-        fn start(&self) -> BoxedFuture<'_, Result<(), BackendError>> {
+        fn start(
+            &self,
+            _events: mpsc::Sender<BackendEvent>,
+            speech_stopper: Arc<dyn SpeechStopper>,
+        ) -> BoxedFuture<'_, Result<(), BackendError>> {
+            *self.stopper.lock().unwrap() = Some(speech_stopper);
             Box::pin(async { Ok(()) })
         }
 
@@ -1812,6 +1972,11 @@ mod tests {
         fn resolve_chat_id(&self) -> BoxedFuture<'_, Result<Option<String>, String>> {
             let id = self.chat_id.clone();
             Box::pin(async move { Ok(id) })
+        }
+
+        fn silence_alert(&self) -> BoxedFuture<'_, bool> {
+            let was = self.ringing.swap(false, Ordering::SeqCst);
+            Box::pin(async move { was })
         }
 
         fn shutdown(&self) -> BoxedFuture<'_, ()> {
@@ -2414,6 +2579,39 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(port.sent_outgoings.lock().unwrap().is_empty());
         assert!(rx.try_recv().is_err());
+        backend.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dot_stop_cancels_active_turn_and_silence_alert_forwards() {
+        let port = Arc::new(FakePort::new());
+        let runtime = Arc::new(FakeRuntime::connected(Arc::clone(&port)));
+        runtime.ringing.store(true, Ordering::SeqCst);
+
+        let backend = MuseBackend::with_runtime(
+            test_config(),
+            Arc::clone(&runtime) as Arc<dyn SessionRuntime>,
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        backend.start(tx).await.unwrap();
+
+        assert!(backend.silence_alert().await);
+        assert!(!backend.silence_alert().await);
+
+        backend.start_call().await.unwrap();
+        let _ = next_ev(&mut rx).await; // wake
+        let _ = next_ev(&mut rx).await; // Listening
+
+        let stopper = runtime.stopper.lock().unwrap().clone().unwrap();
+        assert!(stopper.stop_speech().await);
+        match next_ev(&mut rx).await {
+            BackendEvent::State { state, reason } => {
+                assert_eq!(state, SessionState::Idle);
+                assert_eq!(reason.as_deref(), Some("dot.stop"));
+            }
+            other => panic!("expected Idle(dot.stop), got {other:?}"),
+        }
+        assert!(!stopper.stop_speech().await);
         backend.shutdown().await;
     }
 }
