@@ -1167,10 +1167,12 @@ pub fn read_muse_model(path: &Path) -> Result<Vec<u8>, WakeWordError> {
             path: path.to_path_buf(),
             detail: e.to_string(),
         })?;
-    let meta = file.metadata().map_err(|e| WakeWordError::MuseModelInvalid {
-        path: path.to_path_buf(),
-        detail: e.to_string(),
-    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| WakeWordError::MuseModelInvalid {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
     if !meta.is_file() {
         return Err(WakeWordError::MuseModelInvalid {
             path: path.to_path_buf(),
@@ -1216,11 +1218,11 @@ impl MuseWakeWordApi {
                 path: path.clone(),
                 detail: e.to_string(),
             })?;
-            let create: FnWwRunnerCreate = load_sym(&lib, &path, b"ww_runner_create\0")?;
-            let destroy: FnWwRunnerDestroy = load_sym(&lib, &path, b"ww_runner_destroy\0")?;
-            let reset: FnWwRunnerReset = load_sym(&lib, &path, b"ww_runner_reset\0")?;
-            let feed: FnWwRunnerFeed = load_sym(&lib, &path, b"ww_runner_feed\0")?;
-            let ok: FnWwRunnerOk = load_sym(&lib, &path, b"ww_runner_ok\0")?;
+            let create: FnWwRunnerCreate = load_symbol(&lib, &path, b"ww_runner_create\0")?;
+            let destroy: FnWwRunnerDestroy = load_symbol(&lib, &path, b"ww_runner_destroy\0")?;
+            let reset: FnWwRunnerReset = load_symbol(&lib, &path, b"ww_runner_reset\0")?;
+            let feed: FnWwRunnerFeed = load_symbol(&lib, &path, b"ww_runner_feed\0")?;
+            let ok: FnWwRunnerOk = load_symbol(&lib, &path, b"ww_runner_ok\0")?;
             return Ok(Self {
                 lib_path: path,
                 _lib: lib,
