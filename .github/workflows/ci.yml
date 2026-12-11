@@ -82,3 +82,8 @@ jobs:
         env:
           MUSE_SDK_PATH: ${{ github.workspace }}/muse-gadget-sdk
         run: cargo test --test muse_conformance -- --ignored
+
+      - name: BLE pairing vectors against the SDK checkout
+        env:
+          MUSE_SDK_PATH: ${{ github.workspace }}/muse-gadget-sdk
+        run: cargo test --lib muse::ble -- --ignored

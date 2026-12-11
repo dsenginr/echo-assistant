@@ -38,10 +38,10 @@ Planned `src/muse/` layout (see `museplan.md`, Appendix B):
 | `identity.py`, `config.py` | `src/muse/state.rs` | M3 |
 | `muse_turn.py` | `src/muse/turn.rs` | M3 |
 | `device_guide.py`, `protocols/DEVICE.md` | `src/muse/commands.rs` | M3, M6 |
-| `pairing.py` | `src/muse/pairing/crypto.rs` | M4 |
-| `ble_setup.py`, `pair.py` | `src/muse/pairing/setup.rs` | M4 |
-| `ble_framing.py` | `src/muse/pairing/framing.rs` | M4 |
-| `ble_server.py` | `src/muse/pairing/gatt.rs` | M4 |
+| `pairing.py` | `src/muse/ble/crypto.rs` | M4 |
+| `ble_setup.py`, `pair.py`, `network.py` (setup's checks) | `src/muse/ble/setup.rs` | M4 |
+| `ble_framing.py` | `src/muse/ble/framing.rs` | M4 |
+| `ble_server.py` | `src/muse/ble/gatt.rs` | M4 |
 | ESP32 `muse_chat_session.cpp`, `muse_chat_link.c` | `src/backends/muse.rs` | M5 |
 | `voice_call.py`, `voice_gate.py` | `src/muse/voice_call.rs` | M8 |
 | `wakeword.py` (C API only) | `src/satellite/wakeword.rs` | M7 |
@@ -56,9 +56,10 @@ uv run --no-project --with websockets --with cryptography python tools/muse-vect
 uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_transport_vectors.py --sdk $SDK --out tests/vectors/muse/transport_v1.json
 uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_api_vectors.py       --sdk $SDK --out tests/vectors/muse/api_v1.json
 uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_turn_vectors.py      --sdk $SDK --out tests/vectors/muse/turn_v1.json
+uv run --no-project --with websockets --with cryptography python tools/muse-vectors/gen_pairing_vectors.py   --sdk $SDK --out tests/vectors/muse/pairing_v1.json
 ```
 
-Output is deterministic: CI (`muse-conformance`) regenerates every `gen_*.py` into a temp directory and fails if it differs from the committed files. Rust unit tests check byte equality against them.
+Output is deterministic: CI (`muse-conformance`) regenerates every `gen_*.py` into a temp directory and fails if it differs from the committed files. Rust unit tests check byte equality against them. `tests/vectors/muse/link_pairing_v5.json` is not generated: it is Meta's own vector file, copied verbatim from `esp32/tests/vectors/link_pairing_v5.json` (Apache-2.0, see `NOTICE`); an ignored test compares the copy with the SDK checkout.
 
 ## Conformance tests
 
@@ -124,6 +125,41 @@ Every wait ends at once on `StopHandle::stop()`. The invoke slots (4) are shared
 - As in the SDK, a session longer than 3 h keeps its token until it ends: tokens are checked at the top of the loop only.
 
 `ask.rs` is the SDK's `send_and_wait`: the chat subscription opens before the message goes, the answer is what follows the message's own `message.user` event (a `ReplyReader` picks it out), a side chat Muse does not know (`404` on the subscription) is created by the message and followed after it, and the wait ends on the first of: the answer is complete, the stream ends, or the deadline (a partial answer is reported as such). It is generic over a `ChatPort` (implemented by `LinkSession`), so it is unit-tested on scripted streams.
+
+## BLE pairing (`src/muse/ble/`)
+
+M4's protocol half. The radio half (`gatt.rs`, BlueZ over D-Bus) only moves raw packets; everything else is here.
+
+- `crypto.rs` ports `pairing.py`: pairing v5 community mode (P-256 ECDH, HKDF-SHA256, AES-256-GCM records with strictly sequential counters, the canonical transcript, generation tokens that stop work from an abandoned attempt acting on a newer one). `build_transcript` also builds the official (fleet-signed) transcripts so every vector in `link_pairing_v5.json` is checked; the test suite verifies the official vector's ECDSA proof too. Keys live in zeroizing buffers.
+- `framing.rs` ports `ble_framing.py`: `0xFE | index | total | fragment`, at most 160 bytes per packet.
+- `setup.rs` ports `ble_setup.py` (plus `pair.py`'s verify-and-save and `network.py`'s connectivity checks) as an async `SetupController`. It consumes `BleEvent`s and talks through `Arc<dyn BleTransport>`. `get_device_info` is plaintext at any time; `wifi_scan`, `provision_v2` and the rest need an encrypted, confirmed session. `provision_v2` checks the named servers against the allowlist, checks the device token with `fetch_vms`, then saves `pairing.json` under the owner lock, in the pairing lock, with the SDK's field names (including `preferred_vm_id`, `access_token_saved_at` and `sdk_token_hint`). The Dot never joins a Wi-Fi network: `wifi_scan` reports the one it is already on.
+
+`SystemNetwork` checks connectivity with a TCP connect to the Muse API and reads the SSID, without root, from `nmcli`, `iw dev <if> link`, `iwgetid -r` or `wpa_cli status` (first to answer); when none does it offers "Use current connection" like the SDK.
+
+### Running a pairing window
+
+```rust
+let Preflight::Ready(identity) = preflight(&store, sdk_token.as_deref(), force)? else { /* AlreadyPaired / InvalidSdkToken */ };
+let mut config = SetupConfig::new(store, identity, env!("CARGO_PKG_VERSION"));
+config.sdk_token = sdk_token;
+let controller = SetupController::new(config, Arc::new(HttpAccount::new(ApiClient::new()?)),
+                                      Arc::new(SystemNetwork::default()), transport /* Arc<dyn BleTransport> */);
+let window = controller.window();            // BLE name, timeout, has_sdk_token: show these to the user
+// start the radio; it feeds BleEvents into `events` and watches controller.paired() for the advertisement flag
+let outcome = run_window(&controller, events).await;   // Paired | WindowClosed
+```
+
+### Where dotdot differs from the SDK (decided)
+
+- `unpair` is a sensitive action (plaintext gets `error_encryption_required`) but, as in the Linux SDK, is not implemented over BLE; use `dotdot muse unpair`.
+- `encode_chunks` always leaves room for one payload byte per packet (the SDK mis-computes an MTU of 4 to 6, which no ATT link has).
+- JSON the device writes is compact UTF-8; Python's `json.dumps` escapes non-ASCII as `\uXXXX`. Same JSON to the phone.
+- `Network::is_online` connects straight to the API host and does not honour `https_proxy`.
+- Logs name actions and statuses, never message bodies.
+
+### Not covered by tests
+
+A real phone and a real BlueZ stack (the M4 gate), a radio with an MTU below 23, and `SystemNetwork` against real `nmcli`/`iw`/`wpa_cli` (only their output parsers are tested). The SDK's own `pair.py` flow end to end is covered by the fake-transport tests; cross-checking this controller against the SDK's Python controller over a live link is not done.
 
 ## CLI
 
