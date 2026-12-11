@@ -1,389 +1,464 @@
-# Muse on an Echo Dot 2nd Gen — Plan
+# Muse on an Echo Dot 2nd Gen — Build Plan (rev 2)
 
-**Repo:** `dsenginr/echo-assistant` (public fork of `buddyh/dotdot`, forked 2026-12-10, no local commits yet at plan time; upstream `buddyh/dotdot` v0.1.1, created 2026-12-10, ~35 stars)
-**Date of plan:** 2026-12-10 / 2026-12-11
-**Status:** Plan only. No code written, no Dot flashed, no Muse pairing done.
-**Goal:** Say "Hey Muse" (or press the Action button) on a 2nd-gen Echo Dot, have *your own* Muse answer, and hear the answer spoken from the Dot's speaker. No Alexa, no Amazon cloud, no Home Assistant required for the Muse path.
+**Repo:** `dsenginr/echo-assistant` (fork of `buddyh/dotdot` v0.1.1)
+**Revised:** 2026-12-11. Replaces Muse's first draft (still in git history at commit `d7f67ca`).
+**Status:** Plan only. No code written yet. The Dot is stock (still running Alexa).
+**Goal:** Say "Hey Muse" (or press the Action button) to a 2nd-gen Echo Dot, and your own Muse answers in its own voice from the Dot's speaker. No Alexa, no Amazon cloud, no OpenAI, and no extra computer that has to stay on.
 
-## TL;DR — verdict
+**Pinned sources (re-check before each milestone):**
 
-Yes, this is doable, and `echo-assistant` / `dotdot` is a better starting point than the TECHO5 / hey-muse route, for one structural reason:
-
-> **The Muse work belongs on the Linux bridge host, not on the Dot.** The Dot is already just a microphone + speaker + LED ring + button that streams 16 kHz PCM over a WebSocket. Adding Muse means adding a third voice backend to the bridge. The Dot satellite needs no firmware change except a wake-word phrase.
-
-That said, this is **not** a config-only change. There is no Muse code anywhere in `dotdot`, in `dsenginr/echo-assistant`, or in any of Bradley's other 19 `dsenginr` repos (checked 2026-12-10). Muse's Gadget SDK has **no Rust client**. The single hardest piece of work is the Muse client itself: BLE pairing, Noise XX, protobuf framing, VM discovery, token rotation, and the voice-note turn flow. Everything else — Dot install, bridge, wake word, TTS — is known, documented work with a clear path.
-
-**Recommended shape:** Phase 0 validates stock `dotdot` end-to-end first. Then build the Muse backend in two steps: (1) a spike that proves a voice turn against real Muse using an existing reference implementation on the bridge host, (2) only then write the native Rust backend — or, if the spike shows the native port is too costly, ship a Python/Go sidecar backend instead. Do not start by rewriting the Dot firmware. Do not start by porting Noise to Rust blind.
-
-**Rough effort (see §9 for the breakdown, not a promise):** 2–4 focused days for a working first version if the spike goes well, plus a full day for the Dot install and testing; 1–2 weeks if the Noise/pairing port fights back, or if stock `dotdot` itself is broken. The Dot install is the only irreversible step.
+| Source | Commit | Date |
+|---|---|---|
+| `facebookincubator/muse-gadget-sdk` | `32258a9ad96e25523be1d6b36817df13ce5606a6` | 2026-12-10 |
+| `liamtw22/pmaports-biscuit` (Nura) | `c7f016650de22f0f759335d9f278936f65c12d54` | 2026-09-30 |
+| this repo, base for the work | `0843701` (`main`) | 2026-12-11 |
 
 ---
 
-## 1. What the system looks like today (verified)
+## What changed from the first draft, and why
 
-### 1.1 `dotdot` architecture
+Every claim below was checked against the pinned SDK and Nura source, not against summaries.
 
-Single Rust binary (`dotdot`, crate `dotdot-bridge`, Rust 1.88+, edition 2024), two sides:
+| First draft said | This plan does | Why |
+|---|---|---|
+| Phase 0: prove stock `dotdot` with an OpenAI-compatible `modular-pipeline` round trip | **Dropped.** The Dot's audio path is proven with a local `loopback` backend (no cloud service at all), then with Muse itself | Your call. OpenAI adds nothing to a Muse build |
+| Run the Muse client on an always-on Linux bridge host (Pi or mini PC) | **The Muse client runs on the Dot**, in the same `dotdot` process as the satellite | Muse does the speech recognition, the thinking and the voice in its cloud. The client is TLS + Noise + HTTP, nothing heavy. Meta's ESP32 gadgets run the same client on a microcontroller |
+| "Muse doesn't speak gadget replies", so pick a TTS vendor (OpenAI `gpt-4o-mini-tts` etc.) | **Muse speaks its own replies.** Send the voice note with `output_modality: "voice"`, then fetch MP3 from `GET /api/voice/tts-stream?message_id=…` | `linux/src/musegadget/link_client.py` at the pinned commit (`send_voice`, `stream_tts`). The "doesn't speak" line is an old comment in the ESP32 dictation code |
+| Spikes with the hey-muse Go tools and a Python graft before writing any Rust | **Offline proof**: golden byte vectors and the SDK's own fake Muse VM (it runs a real Noise responder) test the Rust client with no live server. Plus one optional 1–2 hour probe of server policy (P1) | The SDK ships the test doubles we need. The only things a live server must answer are policy questions |
+| Borrow pairing from hey-muse or the Python SDK (Route A2) | **Native `dotdot muse pair` on the Dot over Bluetooth LE** | Nura's kernel patch 0089 records LE advertising working on the Dot, seen from a phone. The Dot can pair like any Muse gadget. A fallback is in M4 |
+| Main chat or side chat: undecided | **Dedicated "Echo Dot" chat** (your call). `chat = "main"` stays available as a setting | The SDK's reply tracking is most reliable on a chat the gadget owns (`MuseTurn(owns_chat=True)`) |
+| Realtime voice as a "stretch" | **Q&A turns ship first** (your call). Realtime voice calls are a full milestone (M8) | |
+| Control stream `POST /link-control`, node id `homelink-…` | `POST /api/gadget/control` on the Gadget service (6). Node id `gadget-` + 6 hex digits | Both come from lux-watch's October snapshot. The pinned SDK uses the new forms |
+| "The Noise nonce is big-endian, a deviation from the spec. Hand-roll it" | It is the Noise spec for AES-GCM (§12.4 of the Noise spec). The `snow` crate should interoperate as is | The conformance test in M2 settles it either way |
+| "Hardware mute is a hard gate" | Mute is enforced in **software** by Nura (`biscuit-audio.py` switches the mic ADCs off and lights the LED), plus `dotdot`'s own gate | Nura's own source: "the privacy line does NOT gate the microphones on this board." Still a strong gate, but not a hardware cut-off |
 
-```
-Echo Dot 2nd Gen (biscuit)                Linux bridge host
-Nura / postmarketOS                       dotdot bridge (:8765/ws)
-  Action button (evdev mt6779-keypad:583)   WebSocket, Bearer <redacted>
-  Wake word "Hey Dot" (optional,            Backend A: chatgpt-dot-call
-    on-device sherpa-onnx + onnxruntime)      - Chrome/Chromium via CDP
-  Hardware mute (/run/biscuit-audio/muted)    - isolated PipeWire nodes
-  LED ring (/run/biscuit-ring/control)      Backend B: modular-pipeline
-  Mic hub (/run/biscuit-mic/*.sock)           - RMS VAD -> STT -> LLM -> TTS
-  PipeWire playback                             (all OpenAI-compatible HTTP)
-  OpenRC service: dotdot-satellite
-    (taskset -c 1-3, /var/lib/dotdot)
-```
+## Decisions (2026-12-11)
 
-Key verified facts from the repo as forked (commit `e02bb08`, `main`):
+1. **Runs on the Dot.** One `dotdot run` process does it all. Bridge-host mode stays possible for anyone who wants it; it is not needed.
+2. **The Dot is stock**, so the plan includes the unlock, backup and Nura install (H1).
+3. **Q&A turns first**, realtime voice calls second.
+4. **Dedicated Dot chat** in Muse.
+5. **No OpenAI anywhere.** Muse's own voice. A third-party or local voice only if Meta refuses both Muse voice paths, and only with your sign-off.
+6. **Native pairing** in `dotdot`, no Go or Python tools in the finished product.
 
-- **Protocol (`src/protocol.rs`):** 16 kHz mono s16le PCM, 20 ms frames (640 bytes), binary frames `0x01` uplink / `0x02` downlink, plus JSON control messages (`Hello`, `Welcome`, `Trigger`, `Mute`, `State`, `Earcon`, `Ping`/`Pong`, `Error`). `SessionState`: Idle / Connecting / Listening / Speaking / Error.
-- **Bridge server (`src/bridge/server.rs`):** WebSocket on `:8765/ws`, constant-time Bearer <redacted> check, one active satellite at a time, forwards backend `BackendEvent`s (`DownlinkPcm`, `State`, `Earcon`, `Error`) to the Dot, forwards uplink PCM to the backend.
-- **Backends (`src/backends/mod.rs`):** a clean trait — this is the extension point:
-  ```rust
-  pub trait VoiceBackend: Send + Sync {
-      fn name(&self) -> &'static str;
-      fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>>;
-      fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>>;
-      fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
-      fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
-      fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;
-      fn shutdown(&self) -> BoxFuture<'_, ()>;
-  }
-  pub fn create_backend(config: AppConfig, dotenv_path: Option<PathBuf>) -> Arc<dyn VoiceBackend>
-  ```
-  Only two implementations exist today: `chatgpt_dot.rs` (595 lines) and `modular.rs` (771 lines).
-- **Modular pipeline (`src/backends/modular.rs`) — the template to copy:** `UtteranceVad` (RMS threshold, trailing-silence flush, `max_utterance_sec` default 20.0 s), `wrap_pcm_as_wav()` (44-byte RIFF header, 16 kHz PCM16 mono), rolling history capped at 20 messages, then TTS via `POST {tts_base_url}/audio/speech` with `response_format=pcm`, resampled (e.g. 24 kHz → 16 kHz) and streamed back as 20 ms `DownlinkPcm` frames with real-time pacing. A Muse backend reuses at least the VAD, the WAV wrapper, the TTS streaming, and the state/error plumbing — it replaces only the STT+LLM middle.
-- **Config (`src/config.rs`, `config.example.toml`):** `BackendKind` is only `ChatgptDotCall | ModularPipeline`, `#[serde(deny_unknown_fields)]` everywhere, secrets resolved from `.env` / environment (never from TOML). Adding a backend means adding a `BackendKind::Muse` variant, a `[backends.muse]` section, and updating `config.example.toml` — there is a unit test asserting the example parses cleanly.
-- **Satellite (`src/satellite/daemon.rs`, `hardware.rs`):** connects to the bridge with `Authorization: Bearer <redacted>`, sends `Hello` with its audio format, watches the hardware mute file and the Action button, optionally runs the sherpa-onnx wake-word worker, opens Nura's `call.sock` mic hub only after a local trigger, and drives the LED ring from bridge `State` messages. **No audio leaves the Dot while idle.** `satellite check` verifies token, mic sockets, ring FIFO, mute file, PipeWire runtime, playback binary, and wake-word runtime.
-- **Deploy (`src/bridge/deploy.rs`, `deploy/openrc/dotdot-satellite.initd`, `deploy/systemd/dotdot-bridge.service`):** `dotdot deploy [--dry-run]` copies the `aarch64-unknown-linux-musl` binary, `config.local.toml`, `.env`, optional sherpa-onnx artifacts, and the OpenRC service to `/var/lib/dotdot` on the Dot over SSH. Note: `/opt` on Nura is a tiny ~14 MB persist partition — do not put binaries/models there. Cross-compiling needs `cargo-zigbuild` + Zig and `-C target-feature=-crt-static` (musl + `dlopen` for sherpa-onnx; see `CONTRIBUTING.md`).
-- **Security (`docs/SECURITY.md`):** bridge speaks plain `ws://` by design — LAN / Tailscale only, never port-forward 8765 to the internet without a TLS terminator. CDP loopback is unauthenticated. `.env`, `config.local.toml`, `.chromium-profile/` are gitignored and must stay that way.
-- **Wake word (`docs/WAKEWORD.md`):** optional, off by default. On-device, open-vocabulary keyword spotting with sherpa-onnx v2.0.4 (`libsherpa-onnx-c-api.so`, `aarch64-linux-musl`) + Alpine `onnxruntime`, model `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`, phrase configurable (`wake_word_phrase`, default `"hey dot"`, threshold 0.25, score 1.5, threads 2). Audio is never streamed while listening for the wake word.
+---
 
-### 1.2 What Muse is, in gadget terms
+## 1. Facts this plan rests on
 
-- Muse is Meta's personal AI agent. A "gadget" is a physical device that pairs with the Muse phone app and talks to the owner's Muse (a cloud VM) over an encrypted session. This is **not** an OpenAI-compatible API, and there is no HTTP LLM endpoint to point `modular-pipeline` at. That shortcut does not exist.
-- **SDK:** `facebookincubator/muse-gadget-sdk` (Apache 2.0, Oct 2026). Two SDKs: ESP32 Device SDK (C/C++, dedicated gadget) and Linux Device SDK (Python, any Linux box with Bluetooth LE). **There is no Rust SDK, no Rust client, and no official Rust example.** Any Rust Muse client is a port.
-- **Token:** an SDK token from `gadgets.muse.ai` (Account → SDK tokens), format `mgst_` + 43 base64url chars. Personal, max 50 devices per token (per hey-muse docs). Never publish it, never commit it, never put it in an image or release. Muse records the token only when the device pairs — changing it later means re-pairing.
-- **Pairing:** BLE GATT, protocol v5, P-256 ECDH, community mode (`pairing_auth="none"`, app-tap confirms). The phone app provisions a device token pair (`access_token`, `refresh_token`, `token_type: "device"`, plus `username`, `api_url`, `api_url_v2`, `noise_host`). Pairing is open for 10 minutes, only when started on the device. Community pairing protects against **passive** observers only — it cannot stop an active man-in-the-middle. Pair on a trusted network.
-- **Steady state (per the Python Linux SDK, the canonical reference):** `GET https://api.muse.ai/fetch_vms` with the device token → pick the default VM → open `wss://{noise_host}/v1/noise?vm_id={vm_id}` with `Authorization: Bearer <vm_auth_token>` → Noise XX handshake → open long-lived `POST /link-control` stream → send `link.register` with a `commands_v2` allowlist. Reconnect with exponential backoff (2 s → 60 s). Device tokens live ~4 h, rotated at ~3 h. `link.unpaired` / 401 on refresh → delete pairing, re-pair required.
-- **Noise:** `Noise_XX_25519_AESGCM_SHA256`, three-message handshake, both static keys freshly generated per handshake (no long-term device static key), empty handshake payloads, AES-256-GCM, HKDF-SHA256 key schedule. Post-handshake framing is two nested layers: chunked protobuf `NoiseTransportFrame`s (≤65,489 bytes payload per chunk, ≤256 chunks, ≤16 MiB per reassembly, 60 s TTL), then a service envelope (`ServiceRequest`/`ServiceResponse`, `ServiceFrame` with `stream_id`, `ApplicationRequest`/`ApplicationResponse`/`BodyChunk`/`Reset`). The protobuf codec is hand-rolled — no `.proto` file ships. The best independent spec of all of this is `arvindavidson/lux-watch`'s `docs/PROTOCOL.md`, extracted from the Python SDK with file/line citations; treat it as the porting spec, and verify every claim against the SDK snapshot it cites.
-- **Voice turns — two different flows, do not conflate them:**
-  1. **Voice note (ESP32 `muse_chat_link.c`, and hey-muse):** `POST /chat/stream` with JSON `{"message":"", "output_modality":"text", "items":[{"type":"file","mime_type":"audio/wav","filename":"voice_note.wav","data_base64":"<base64 WAV>"}]}`. WAV is 16 kHz PCM16 mono, 44-byte header with unknown (`UINT32_MAX`) lengths. The reply streams back over a long-lived `POST /chat/subscribe` NDJSON stream (`delta.text_append`, `delta.message_done`, etc.). **Muse does not speak gadget replies** — TTS is the gadget builder's own responsibility. This is the flow that matches `dotdot`'s utterance model (VAD → one WAV → one text reply → TTS → stream PCM back).
-  2. **Live dictation / realtime voice (ESP32 `muse_chat_session.cpp`, and Linux SDK `musegadget voice-call`):** `POST /api/voice/dictation?sample_rate_hz=24000`, mic streamed live as 24 kHz PCM16 mono in ~8 KiB chunks while talking, NDJSON partial/final transcripts, then `/chat/stream` + `/chat/subscribe` as above. The Linux SDK's `voice-call` is WAV-first or `--live` (PortAudio), input PCM16LE mono **24 kHz**, 960 samples every 40 ms, 45 s inactivity / 300 s overall timeout, half-duplex by default, barge-in handling, `end_call_stop` capability offer. This is lower-latency and more conversational, but substantially more protocol surface (call admission, media endpoint, SRTP for video, turn lineage, settlement tracking) and the server must admit the device to `/voice/realtime` and `/voice/end-call`.
-  **Decision for this plan: build the voice-note flow first (Phase 3–4). Realtime voice is Phase 7 stretch, only if the voice-note version proves the rest of the stack.**
-- **What Muse can do on a device:** only what the gadget offers in `link.register` `commands_v2`. hey-muse offers `echo.start_timer`, `echo.list_timers`, `echo.cancel_timers`, `echo.set_alarm`, `echo.list_alarms`, `echo.delete_alarm`, `echo.stop`, `echo.set_volume`, `echo.find_radio`, `echo.play_radio`, `echo.save_station`, `echo.list_stations`, `echo.show_on_screen`. The Linux SDK offers `system.run`, `file.read`, `file.write`, `device.health` — **do not offer `system.run` / `file.read` / `file.write` from the bridge host.** That would give Muse shell/file access to the host account. The Dot has no screen, so `show_on_screen` and any avatar are out (hey-muse: "The Spot and the Dot do not draw it").
-- **Latency reference:** hey-muse on a Show 5 2nd gen took 7–11 s from end of speech to end of answer, 4–8 s of that Muse thinking. Expect similar or worse on the voice-note path (upload + transcribe + think + TTS), and say so to users. This is not an Alexa-speed device.
+### 1.1 Muse Gadget SDK (pinned commit)
 
-### 1.3 The reference implementation that already does Muse-on-Echo
+The Python Linux client (`linux/src/musegadget/`, about 12,800 lines) is the reference for the Rust port. About 7,000 of those lines are in scope (Appendix B).
 
-`wobsoriano/hey-muse` (fork of TECHO5, MIT): a Go port of the Linux SDK client (`echod/internal/lib/muse`, `echod/internal/lib/muse/pairing`, `echod/internal/feature/muse`, `echod/internal/feature/voice/muse.go`, `echod/internal/lib/speech`). Tested on **one Echo Show 5 2nd gen only, Oct 2026**; the Dot is explicitly **not tested** ("the Show 5 1st gen, the Show 8, the Spot and the Dot" — not tested). Its release carries a Show 5 boot image only. Its value to this plan is not its firmware — it is the **Go code and its docs** (`docs/muse.md`, `docs/getting-started.md`, `tools/wake/README.md`, `tools/muse-avatar/README.md`): pairing via `musepair` CLI, `musecheck` to test a pairing with a WAV, the turn logic ("the first pause in Muse's answer is taken as the whole answer"), cloud voice (OpenAI-style `/audio/speech`, default `gpt-4o-mini-tts`) vs built-in SVOX Pico, and the exact `muse.json` pairing file format (`/data/misc/techo5/muse.json`, root-readable only). Read it before writing any Rust.
+**Connection, all the time (not just during a question):**
+- `GET {api_url_v2 or https://api.muse.ai}/fetch_vms` with `Authorization: Bearer <device access_token>`, `X-API-Version: 1.0.0`, 15 s timeout. Choose the VM: `preferred_vm_id` from pairing if listed, else `default: true`, else the first (`service.select_vm`).
+- `wss://{noise_host}/v1/noise?vm_id={vm_id}` with `Authorization: Bearer <vm_auth_token>`. A 401 or 403 means fetch the VMs again, not retry the same bearer. WebSocket ping every 20 s.
+- Noise `Noise_XX_25519_AESGCM_SHA256`: empty payloads, a fresh static key per handshake, 20 s timeout.
+- Inside Noise: protobuf `NoiseTransportFrame` chunks (≤65,489 B each, ≤256 chunks, ≤16 MiB, 60 s reassembly TTL), then a service envelope (`ServiceRequest`/`ServiceResponse`/`ServiceFrame`, `ApplicationRequest`/`ApplicationResponse`, `BodyChunk`, `Reset`). Client stream ids count up from 1. There is no `.proto` file: `noise/_proto.py` and `noise/envelope.py` are the schema.
+- Control stream: `POST /api/gadget/control` on service `gadget` (6), body left open. JSON messages both ways, each prefixed with a little-endian u32 length. Zero length is a keepalive. At most 256 KiB per device message, 4 MiB inbound. The device sends `link.register`, then a `link.result` for each `link.invoke` (at most 4 running at once). `link.unpaired` or `node.unpaired` means Muse removed the device: delete the pairing.
+- `link.register` params: `node_id`, `display_name`, `platform: "linux"`, `version`, `device_family: "gadget"`, `model_id` (`[a-z0-9-]{1,64}`, not starting `muse-` or `esp-link`), `metadata.model_name`, `is_wakeup_supported: false`, `commands_v2`. `device.guide` (at most 4,096 bytes of Markdown, per `protocols/DEVICE.md`) is answered locally.
+- Every other request goes to service `daemon`.
+- Device token lives about 4 h. Rotate at 3 h: `POST {root}/device_token/refresh`, `Authorization: Bearer hatch_refresh:<raw refresh token>` (strip any prefix the token already has; never present the access token), body `{"device_id": <node_id>, "sdk_token": <mgst_…>}`. A 401 means the pairing was revoked. Reconnect backoff 2 s → 60 s, at least 15 s after an auth failure, reset after 30 s healthy.
 
-### 1.4 The Dot hardware path (Nura / postmarketOS)
+**One Q&A turn in Muse's voice:**
+- Keep `POST /chat/subscribe` open with `{"session_id": <Dot chat id>}` (NDJSON events). A 404 means the chat doesn't exist yet; the first message creates it, then subscribe.
+- `POST /chat/stream` with `{"message": "", "device_id": <node_id>, "session_id": <Dot chat id>, "output_modality": "voice", "device": "mcu-wearable", "items": [{"type": "file", "mime_type": "audio/wav", "filename": "voice_note.wav", "data_base64": …}]}`. WAV at most 2 MiB (about 65 s of 16 kHz mono). Headers `Content-Type: application/json`, `x-request-id: <uuid4>`, `x-app-id` (the SDK sends `musegadget`). 60 s timeout. The acknowledgement carries `message_id`, `session_id` and `is_thread: true`.
+- Follow the reply with a port of `muse_turn.MuseTurn(owns_chat=True, replay_scope=…)`: events `delta.message_start`, `delta.text_append`, `delta.message_done`, `message.assistant`, `agent.status`, `task.status`, deduplicated by `seq`. *Complete* = every reply done and (task finished or 3 s quiet). *Settled* = task finished and a 1 s grace period passed.
+- For each reply message: `GET /api/voice/tts-stream?message_id=…` (fall back to `/voice/tts-stream` on 404), `Accept: audio/mpeg`, at most 8 MiB. That is MP3 in Muse's voice.
+- `device: "mcu-wearable"` asks Muse for short plain sentences, for that request only.
 
-- **Only this device:** Echo Dot 2nd generation (2016, model RS03QR, codename `biscuit`, MediaTek MT8163). No other Echo. Dot 3rd gen and later are not supported by `dotdot`'s Nura path.
-- **Install (`liamtw22/pmaports-biscuit`, `installer/INSTALL.md`):** (1) unlock with **amonet-biscuit v2** (XDA thread, `fastbrick.sh`/`fastbrick.bat`, hold Action while plugging in power, green light = factory fastboot, ends in TWRP, white light) and flash **Fire OS 6** twice, once per slot — tested with `update-kindle-biscuit_puffin-NS6574_user_7623_0013121734532.bin` (Fire OS 6.5.7.4, SHA256 `64ab6d2d…d46d8`). **Do not skip Fire OS 6:** postmarketOS takes Wi-Fi, Bluetooth, microphone firmware and the speaker correction curve from it. Keep Fire OS off Wi-Fi (an Amazon update can re-lock the bootloader). (2) `amazon-biscuit-backup.zip` in TWRP (~20 s, ~110 MB) — saves partition tables, both eMMC boot areas (one holds factory calibration, existing nowhere else), partitions 1–12, firmware, mic files, speaker curve (`EQ_50.cfg`), sounds, 265 ring animations. Copy it off the device (`adb pull /sdcard/biscuit-backup`, then `touch …/COPIED`) — **the install refuses to start until `COPIED` exists, and the backup is the only way back to Fire OS.** (3) `pmos-amazon-biscuit-vX.Y.zip` in TWRP (~5 min, push to `/tmp`, not `/sdcard`). (4) Reboot, join the `biscuit-XXXX` Wi-Fi network, setup page at `http://192.168.4.1/`, create an account (default before setup is user `user`, password `147147` — finish setup promptly). Settings page thereafter at `http://<name>.local:8080`.
-- **Rollback:** `amazon-biscuit-restore.zip` (restore the Dot's own files into postmarketOS) and `amazon-biscuit-stock-restore.zip` (back to Fire OS 6, then re-flash the Fire OS update twice). amonet and TWRP stay installed, so the Dot stays unlocked.
-- **Kernel:** postmarketOS (renamed Nura, Sep 2026), mainline-based 7.0-rc6 kernel (`bengris32/linux-mtk` + 109 patches) with MediaTek's out-of-tree vendor Wi-Fi driver. Experimental. Updates come from postmarketOS and the project's package feed (`https://liamtw22.github.io/biscuit-apk/edge`).
-- **What Nura already gives `dotdot`:** mic hub sockets, LED ring FIFO, PipeWire playback, hardware mute file, evdev button. `dotdot` does not reimplement any of that — it talks to Nura's daemons.
+**Realtime voice call (M8):** `POST /voice/realtime?call_id=…` (NDJSON stream), `hatch.voice.call.start`, `input_audio_buffer.append` with PCM16LE mono 24 kHz in 960-sample frames, PCM audio deltas back, `end_call_stop` capability offer, `POST /voice/end-call` at the end. 45 s idle and 300 s overall limits. **The server must admit the device**; a client can't bypass that. Vectors: `linux/tests/vectors/realtime_voice.json`.
 
+**Pairing (M4):** BLE GATT service `7fdd3d1c-38ea-46cf-8b46-314ecf5f240c`, RX `4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01` (write), TX `d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c` (notify). Chunk framing `0xFE | index | total | fragment`, at most 160 B per packet, 50 ms apart. Pairing v5: P-256 ECDH, HKDF-SHA256, AES-256-GCM records with strictly sequential counters, community mode (`pairing_auth: "none"`, policy `confirm_app`), `get_device_info` reports `model: "hatch_link"`. `provision_v2` delivers `access_token`, `refresh_token`, `token_type: "device"`, `username`, `api_url_v2`, `noise_host` and an optional `preferred_vm_id`; the device checks them with `fetch_vms` before saving. `pairing_confirmed` carries the SDK token. Identity is a random locally administered MAC kept across unpairing; BLE name `MuseGadget` + its last 6 hex digits (no hyphen); node id `gadget-` + the same 6. Setup window 10 minutes. BlueZ needs `[GATT] ExchangeMTU = 256`. Vectors: `linux/tests/vectors/link_pairing_v5.json`.
+
+**Meta's "Hey Muse" detector:** `libmuse_wakeword.so`, about 170 KB, builds for aarch64, takes 16 kHz audio, C API `ww_runner_create`/`feed`/`reset`/`destroy`, sensitivity low/default/high. Measured on synthetic voices only: about 0.4 false wakes per hour and 74% caught at default.
+
+### 1.2 `dotdot` (this repo)
+
+- `VoiceBackend` trait in `src/backends/mod.rs` is the extension point. `modular.rs` already has what the Muse backend reuses: `UtteranceVad`, `wrap_pcm_as_wav`, the resampler and paced 20 ms downlink frames.
+- The bridge server's idle watchdog (90 s) counts audio louder than RMS 150 and the Speaking state as activity. A backend can end a session itself by sending `State Idle`.
+- The satellite opens the microphone (`call.sock`) only after a local button press or on-device wake word, and closes it on Idle. The ring maps Idle/Connecting/Listening/Speaking/Error to Nura animations; `act_thinking` exists but only Connecting uses it.
+- `dotdot deploy` downloads the Dot binary from **`buddyh/dotdot`** releases. That has to point at this fork.
+- The aarch64 musl build runs in an Alpine 3.21 container (dynamic musl). C libraries such as libdbus are one `apk add` away there, and present on Nura at runtime.
+- The Dot has 468 MB RAM. The satellite service is pinned to CPUs 1–3.
+
+### 1.3 Nura on the Dot
+
+- Bluetooth works (A2DP speaker, casting, HFP calls). LE advertising works (patch `0089`). **A BLE GATT server has not been tried yet.**
+- **The clock resets to 2010-01-01 after power loss** until chrony syncs, and TLS fails until then.
+- Wi-Fi and Bluetooth share one radio; 2.4 GHz Wi-Fi collapses during Bluetooth audio. Only matters during pairing; prefer 5 GHz.
+- Nura has its own optional voice app (microWakeWord + Home Assistant). **It must stay off** or it competes for the microphones.
+- The microphone front end does beamforming and echo cancellation (matters for interrupting Muse in M8).
+- Volume: write `volume N` to `/run/biscuit-audio/control`, read `/run/biscuit-audio/volume` (0–100). Stock sounds play through `/usr/bin/biscuit-earcon <name>`.
 
 ---
 
 ## 2. Target architecture
 
 ```
-Echo Dot 2nd Gen (biscuit, Nura)          Linux bridge host (always-on)
-  [unchanged except wake phrase]            dotdot bridge :8765/ws
-  Action button / "Hey Muse" wake word       |
-  Hardware mute (hard gate)                  +-- NEW: backends/muse.rs
-  LED ring (Idle/Listening/                   |    VoiceBackend trait
-    Speaking/Error)                           |    - Muse client (Noise XX + protobuf
-  Mic hub -> 16 kHz PCM -> WebSocket  ------->|      framing + fetch_vms + token rotation)
-                                              |    - voice-note turn: WAV -> /chat/stream
-                                              |      -> /chat/subscribe -> text reply
-                                              |    - TTS: reuse modular TTS streaming
-                                              |      (configurable provider/voice)
-                                              |    - link.register: minimal echo.*
-                                              |      command allowlist (timers, volume,
-                                              |      stop) — NO system.run / file.*
-                                              +-- existing: chatgpt-dot-call,
-                                              |    modular-pipeline (untouched)
-                                              |
-                                           Muse phone app (pairing only)
-                                           Muse cloud VM (the user's Muse)
+Echo Dot 2nd gen (Nura)  —  one process, `dotdot run` (OpenRC service: dotdot)
+
+  satellite (existing code)              bridge core (in-process, 127.0.0.1 only)
+  ─────────────────────────              ────────────────────────────────────────
+  Action button / wake word ── trigger ─▶ call state + watchdog
+  mic hub call.sock ── 16 kHz PCM ──────▶ MuseBackend
+  speaker (PipeWire) ◀── 16 kHz PCM ──── │  VAD → WAV voice note
+  LED ring ◀── state (+ new Thinking)    │  MuseTurn follows the reply
+  mute (Nura software gate + ours)       │  MP3 → 16 kHz → paced frames
+                                         └──────────────┬───────────────────────
+  Muse link (always connected, independent of calls)    │
+  fetch_vms · token rotation · Noise XX · control stream · link.register
+  commands (stop, volume, timers, alarms, device.guide)
+  /chat/subscribe (Dot chat) · /chat/stream · /api/voice/tts-stream
+                                         │
+                                         │ TLS (wss + https) over Wi-Fi
+                                         ▼
+                          Muse cloud: api.muse.ai and your Muse VM
+
+Phone: Muse app — pairs once over Bluetooth with the Dot; shows the "Echo Dot" chat
 ```
 
 Design rules:
 
-1. **Dot satellite unchanged in code.** Only config changes: `wake_word_phrase = "hey muse"` (and, if needed, threshold/score tuning). If the wake word proves unreliable, fall back to Action-button-only — that is a supported, working mode today.
-2. **Bridge host owns all Muse state.** Pairing file, device tokens, Noise session, TTS config, conversation history. The Dot never sees a Muse token, and no Muse credential ever transits the Dot–bridge WebSocket (that link carries only PCM and control, protected by the existing `DOTDOT_TOKEN` Bearer <redacted>).
-3. **Reuse `modular.rs` ruthlessly.** VAD, WAV wrapping, TTS resample/stream, history cap, error/state events. The Muse backend should be a *replacement middle* (STT+LLM → Muse voice note), not a second copy of the pipeline.
-4. **One turn at a time, like `modular.rs`.** `busy` flag, spawn a `turn_task`, ignore overlapping utterances, return to Listening after each turn. No barge-in in v1 — interrupting Muse mid-answer is a realtime-voice feature, not a voice-note feature.
-5. **No screen, no avatar, no video.** The Dot has no display. Do not port hey-muse's avatar/display code.
-6. **Fail loud, fail local.** If Muse is unreachable, the bridge sends `BackendEvent::Error` and the ring goes Error; the Dot must not silently hang in Listening, and must not retry in a tight loop against Meta's servers.
+1. **One binary, one process, one service on the Dot.** `dotdot run` starts the bridge on 127.0.0.1 with a random per-boot token and connects the satellite to it. The existing satellite↔bridge WebSocket protocol stays as an internal seam, so the current code is reused as is, and `dotdot bridge` on another machine still works with `backend = "muse"`.
+2. **The Muse link is persistent.** It connects at boot, stays registered, rotates tokens and serves `link.invoke`. A question reuses the open session; there is no handshake per question.
+3. **The microphone stays closed unless a local trigger opened it.** That invariant doesn't change. Muse commands can't open the microphone or change mute.
+4. **Port the SDK; don't reinvent it.** Each Rust module names the SDK file it ports and the pinned commit. Constants are copied from source and checked against the SDK's own vectors and fake VM.
+5. **Muse's reach on the Dot is an explicit allowlist** (§7). No shell, no files.
+6. **Fail visibly.** Error ring, error sound, and a log line that names the step that failed. Never stay stuck in Listening or Thinking.
 
-## 3. Phases
+## 3. What using it feels like (Q&A mode)
 
-### Phase 0 — Prove stock `dotdot` before touching Muse (gate: everything below passes)
+| Moment | Ring | Sound | Rule |
+|---|---|---|---|
+| "Hey Muse" or button | listening | stock wake sound | |
+| Nothing said within 6 s | off | — | false-wake guard: session ends |
+| You talk | listening | — | VAD: RMS 450, 900 ms of trailing silence, 30 s cap |
+| Uploading, Muse working | **thinking** (new state) | — | Muse's `agent.status` events keep the turn alive |
+| Still working after 20 s | thinking | soft "still working" sound | |
+| First reply message finishes | speaking | Muse's voice | Speech starts as each message finishes, not after the whole turn |
+| Answer done | listening | — | 5 s follow-up window: talk again to continue in the same chat |
+| Follow-up window empty | off | — | session ends |
+| Button during thinking or speaking | off | — | cancel: reset the TTS stream, stop playback, drop the turn's late events |
+| Error or Muse unreachable | error | error sound | the log names the failed step |
+| No answer after 90 s | off | "check your phone" sound | the answer still lands in the Dot chat on your phone |
 
-Purpose: the upstream was hours old when forked. If stock `dotdot` does not work on the actual Dot, debugging Muse on top of it is impossible. This phase produces a known-good baseline and de-risks every later phase.
-
-1. Inventory the Dot: confirm model RS03QR (label on the base), current Fire OS version, whether it is already unlocked / already running Nura / TECHO5 / anything else. Photograph the label and record the serial.
-2. Clone `dsenginr/echo-assistant`, build host binary: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`. Record the commit.
-3. On the bridge host, run `dotdot init` (generates `config.local.toml` + `.env` with a random `DOTDOT_TOKEN`), then `dotdot doctor` / `dotdot check` for the bridge with the **modular-pipeline** backend pointed at a known OpenAI-compatible endpoint (e.g. OpenAI, or a local endpoint you already have). Do not start with Muse.
-4. Follow the Nura install (Phase 1) *only after* Phase 0 steps 1–3 are done, then deploy stock `dotdot` satellite: `dotdot deploy [--dry-run]` then real, `dotdot satellite check` on the Dot, start the OpenRC service.
-5. End-to-end smoke test with modular-pipeline: Action button → speak a short question → hear a spoken answer. Then, separately, wake-word test with the default `"hey dot"`. Record: time from end of speech to start of answer, time to full answer, false-wake count over an hour of background audio, and any dropouts.
-6. **Gate:** if the modular-pipeline round trip does not work, stop. Fix or abandon `dotdot` first; do not start Muse work. If it works, the satellite, bridge, network, and audio path are proven and Muse work is isolated to the backend.
-
-*Estimated: 0.5–1 day of focused work excluding the Dot flash itself (see Phase 1).*
-
-### Phase 1 — Dot hardware: Nura install (the only irreversible step)
-
-1. Choose the Dot. If Bradley owns more than one 2nd-gen Dot, pick the one he cares least about (or buy a spare — 2nd-gen Dots are cheap used; a spare removes all risk from the main unit).
-2. Read `installer/INSTALL.md` in full, and the amonet-biscuit v2 XDA thread, before plugging anything in. Verify the Fire OS 6 update file's SHA256 (`64ab6d2d…d46d8` for the tested 6.5.7.4 build; if a newer build is used, verify *its* published hash, do not assume).
-3. Host prep: Linux machine (a live USB is enough) with `adb`, `fastboot`, `python3`, `python3-serial`, a **data-capable** micro-USB cable, and a phone/laptop with Wi-Fi for setup. The bridge host itself can be the flash host if it is Linux; otherwise use a separate laptop.
-4. Unlock with amonet-biscuit v2 (hold Action while plugging in power, green light, run `fastbrick.sh`, confirm `Exploit most likely successful!`, TWRP white light). Flash Fire OS 6 twice (once per slot). **Keep Fire OS off Wi-Fi.**
-5. Backup: `amazon-biscuit-backup.zip` in TWRP, verify the four firmware files / `fireos6: 4 file(s)` / speaker curve / 67 earcons / 265 ring animations, `adb pull` the backup to **two** places (laptop + a safe copy elsewhere), `touch …/COPIED`. This backup is the only way back. Do not proceed without it.
-6. Install postmarketOS: `pmos-amazon-biscuit-vX.Y.zip` to `/tmp` in TWRP, ~5 min, do not unplug. Reboot, join `biscuit-XXXX`, complete setup at `http://192.168.4.1/`, set a strong account password (default `user` / `147147` must not survive setup).
-7. Verify on Nura before deploying `dotdot`: settings page reachable at `http://<name>.local:8080`, speaker plays the setup sound, mic/ring/buttons respond, Wi-Fi is on the same LAN (or Tailscale network) as the bridge host, and the Dot's IP/hostname is stable (DHCP reservation).
-8. **Gate:** Nura boots, setup completes, and the Dot stays on the network across a reboot. If the Dot bricks or boot-loops here, restore from the Phase 1 step 5 backup (or the stock-restore zip + Fire OS re-flash) — do not debug Muse on a sick Dot.
-
-*Estimated: 2–4 hours of careful, unhurried work for a first flash, mostly waiting on flashes and reading. Budget a full evening. The risk is not time — it is a bricked Dot if a step is skipped or interrupted.*
-
-### Phase 2 — Bridge host (choose it now; it decides the rest)
-
-The bridge host must be: Linux, always on (or at least on whenever the Dot should answer), on the same LAN / Tailscale network as the Dot, with PipeWire (or PulseAudio compat), Rust 1.88+ for building, and Bluetooth LE **only if** the pairing route chosen in Phase 3 needs it on the host.
-
-Candidates, in order of preference (decide before Phase 3 — see Unknown U4):
-
-- **A dedicated small Linux box on the LAN** (Raspberry Pi 4/5, mini PC, or a spare laptop running Linux). Best: always-on, Bluetooth LE built in on a Pi, PipeWire available, no dependence on a laptop being open. A Pi 5 is the natural fit and matches the Linux SDK's documented platform.
-- **An existing always-on Linux server / VM at home**, if one exists. Check PipeWire and Bluetooth before committing; a VM without Bluetooth cannot do BLE pairing locally (see Phase 3, option A2).
-- **Bradley's Windows PC via WSL2 / a Linux VM on it.** Possible but weakest: the VM is not always on, Bluetooth passthrough is fiddly, and PipeWire inside WSL is a project in itself. Only if no always-on Linux box exists.
-- **The Muse VM itself (this VM).** No — it reboots roughly hourly and is not on Bradley's LAN. Do not use it as the bridge host.
-
-On the chosen host: install Rust, PipeWire tools (`pactl`, `pacat`), OpenSSH client, `adb`/`fastboot` (for deploy), Tailscale if the Dot will be reached over Tailscale rather than LAN, and a systemd user service for the bridge (`deploy/systemd/dotdot-bridge.service` as a starting point). Verify the host can reach the Dot (`ping`, `ssh`, `dotdot bridge` listening on 8765, Dot WebSocket handshake with the Bearer <redacted>).
-
-### Phase 3 — Muse spike: prove a voice turn *before* writing Rust (the de-risking step)
-
-**Do not write the Rust Muse client first.** The spike answers, with real evidence, the three questions that decide the implementation route: (a) does the voice-note flow work against Bradley's Muse account today, (b) which reference implementation is the most faithful to copy, and (c) how long does a turn actually take.
-
-**Spike 3A — hey-muse Go tools (recommended first):**
-On the bridge host (or any Linux box with Bluetooth), build hey-muse's `musepair` and `musecheck` from `wobsoriano/hey-muse` (branch `muse`). Create a Muse SDK token at `gadgets.muse.ai`, pair once with the Muse app (Developer mode on, Add Device, 10-minute window), then run `musecheck` with a short recorded WAV (16 kHz, a real question) and confirm: the transcript Muse received, the text reply, and the time taken. Keep the pairing file (`muse.json`) — it is the artefact every later route reuses or re-derives. Record the exact commands, the pairing-file location, and the round-trip time.
-
-**Spike 3B — official Python Linux SDK (parallel, same host):**
-Install the Linux SDK (`bash install.sh --sdk-token mgst_…` into `/opt/musegadget`, or a venv checkout) on a *separate* pairing if needed (one token covers up to 50 devices, so a second pairing is cheap). Verify `musegadget run` connects and `musegadget send-user-msg` gets a reply. Then, in Python, graft the ESP32 voice-note flow onto `LinkSession`: `POST /chat/stream` with a base64 WAV item, plus a `POST /chat/subscribe` stream to collect the reply text. This is the flow lux-watch already documented; if it works in Python, the Rust port has a second, independent reference. Also run `musegadget voice-call --vm-id <id> --in-wav q.wav --out-wav r.wav` once, to measure the realtime-voice alternative and to learn whether Bradley's account/VM admits it.
-
-**Spike 3C — wake-word phrase test (on the Dot, after Phase 0):**
-Change `wake_word_phrase` to `"hey muse"` in `config.local.toml`, redeploy, and test detection in a quiet room and with background audio (TV / conversation). sherpa-onnx is open-vocabulary, so the same model *should* work, but threshold (default 0.25) and score (1.5) may need tuning, and "hey muse" may false-trigger or miss more than "hey dot". Record hits/misses/false wakes for at least 30 minutes of background audio. If it is unreliable, ship Action-button-only in v1 and revisit the phrase/threshold later — do not block the Muse backend on wake-word tuning.
-
-**Gate / decision:** after 3A+3B, pick one implementation route (see §4) and write it down with the measured round-trip time. If *neither* spike produces a Muse reply, stop — the blocker is in Muse pairing / the account / the SDK, not in `dotdot`, and writing Rust will not fix it.
-
-### Phase 4 — Implement the Muse backend (native Rust route, if chosen)
-
-Work in a feature branch in `dsenginr/echo-assistant` (e.g. `muse-backend`), small commits, `cargo fmt` / `cargo clippy --all-targets -- -D warnings` / `cargo test` green before every push. Keep `main` working with the two existing backends at all times.
-
-1. **Config:** add `BackendKind::Muse` in `src/config.rs`, a `[backends.muse]` section in `config.example.toml` (and the example-parses test), with fields sketched in Appendix A. Secrets (`MUSE_SDK_TOKEN`, device tokens, `DOTDOT_TOKEN`) come from `.env` / environment only — never TOML, never committed. `#[serde(deny_unknown_fields)]` must stay.
-2. **Muse client module** (`src/backends/muse.rs`, plus submodules as it grows: `noise.rs`, `proto.rs`, `pairing.rs`, `session.rs`):
-   - **Identity & pairing store:** stable `node_id` / `device_id` (`homelink-<mac>` / `hatch-link:<mac>`, random locally-administered MAC, persisted across upgrades and unpairing — copy the Python SDK's `identity.py` semantics), `pairing.json` (0600, atomic write) holding the provisioned device token pair, `api_url`/`api_url_v2`, `noise_host`.
-   - **Pairing (the hard sub-task):** implement BLE GATT advertising + protocol v5 (P-256 ECDH, `p256-hkdf-sha256-aes-gcm-v1`, transcript hash, AES-256-GCM records with sequential counters) *or* deliberately defer it: see §4 option A2 (reuse hey-muse `musepair` once, import its pairing file, and implement only the steady-state client in Rust). Either way, pairing is a separate, testable piece from the chat client.
-   - **Steady state:** `GET /fetch_vms` (15 s timeout, `X-API-Version: 1.0.0`), pick the default VM, open `wss://{noise_host}/v1/noise?vm_id={vm_id}` with `Authorization: Bearer <vm_auth_token>`, Noise XX handshake (20 s timeout), open `POST /link-control`, send `link.register` with the minimal `commands_v2` allowlist (see §7), handle `link.invoke` / `link.unpaired`, reconnect with exponential backoff (2 s → 60 s, healthy >30 s resets), rotate device tokens at ~3 h, delete pairing on `link.unpaired` / 401-on-refresh.
-   - **Voice-note turn:** on `UtteranceVad` flush, `wrap_pcm_as_wav()` the utterance, base64 it into `POST /chat/stream` (`output_modality: "text"`, `device_id: <node_id>`, `session_id` = the Muse side chat to post into — see Unknown U9), collect the reply over `POST /chat/subscribe` (dedupe by `seq`, handle `delta.text_append` / `delta.message_done`, settle when all messages are done and nothing arrives for a few seconds — there is **no explicit end-of-turn event**), then hand the text to the TTS path.
-   - **TTS:** reuse `modular.rs`'s TTS streaming (resample + 20 ms `DownlinkPcm` frames, real-time pacing, `SessionState::Speaking`). Provider/voice are config: start with the same OpenAI-compatible TTS the modular backend already supports (e.g. `gpt-4o-mini-tts`, voice TBD — see Unknown U8), and keep a local fallback (Piper / SVOX Pico) as an option. Do **not** invent a Muse voice: Muse returns text, the voice is yours to choose.
-   - **Crates to evaluate (do not add blindly):** `snow` (Noise), `x25519-dalek` + `aes-gcm` + `sha2`/`hkdf` (hand-rolled Noise XX, matching the Python SDK's big-endian nonce construction exactly), `prost` vs hand-rolled protobuf (the Python SDK hand-rolls; `prost` needs a schema you must write from the field numbers in lux-watch §3.3 — either is fine, but the wire bytes must match), `tokio-tungstenite` (already a dependency), `reqwest` (already a dependency). Pin versions, and add byte-for-byte test vectors from lux-watch / the Python SDK's tests before trusting any of it against a live Muse.
-3. **Trait implementation:** `VoiceBackend` for `MuseBackend`, mirroring `ModularPipelineBackend`'s state machine (`PipelineState`-style: `events`, `call_active`, `muted`, `busy`, `vad`, `history`, `turn_task`). `start_call` → `SessionState::Listening`; `stop_call` → cancel `turn_task`, `SessionState::Idle`; `set_muted` → gate uplink, propagate `ControlMessage::Mute`; `shutdown` → close the Noise session cleanly. `create_backend()` gains the `BackendKind::Muse` arm.
-4. **Dot side:** no code change. `config.local.toml`: `backend = "muse"`, `[backends.muse]` filled in, `wake_word_phrase = "hey muse"` (if Spike 3C passed). Redeploy with `dotdot deploy`.
-5. **Tests (required before calling it done):** unit tests for config parsing (example TOML), VAD reuse, WAV wrapping, Noise handshake against the Python SDK's test responder / lux-watch test vectors, protobuf encode/decode round-trips, `fetch_vms` parsing, subscribe dedupe/settling, token-rotation timing, and the bridge server's auth/handshake round-trip (the existing test in `server.rs` is the template). Hardware-free tests must pass in CI. Live tests are manual, on the real Dot, and are recorded in the test log (Appendix B).
-6. **Docs:** update `README.md` (new backend, config, pairing, TTS, wake word, troubleshooting), `docs/SECURITY.md` (Muse token handling, pairing store permissions, what Muse can and cannot invoke), and `CONTRIBUTING.md` if the build gains new system dependencies.
-
-*Estimated: 1–3 days for the client + turn flow if the spike went well and the port is mostly transliteration; 1–2 weeks if Noise/protobuf/pairing need debugging against a live server with no test vector for a failing case. Add a day for tests and docs.*
-
-### Phase 5 — Test on the real Dot (acceptance)
-
-1. `dotdot satellite check` green on the Dot; `dotdot bridge` logs show the Muse backend starting, `fetch_vms` succeeding, Noise handshake completing, `link.register` accepted.
-2. Action-button turns: 10 questions across topics Bradley actually asks (weather, calendar, a fact, a task, a follow-up that needs conversation context). Record transcript vs what Muse heard, reply text, TTS intelligibility, and time from end of speech to start of answer. Target: <15 s end-to-end for a short answer; investigate anything >20 s.
-3. Wake-word turns (if enabled): 10 "Hey Muse" attempts in a quiet room, 10 with TV/conversation in the background. Record hits, misses, false wakes.
-4. Mute test: press the hardware mute button mid-turn and while idle; confirm no audio leaves the Dot (bridge logs show no uplink frames) and the ring stays red.
-5. Interruption / overlap: press Action during a Muse answer; confirm the turn cancels cleanly and the next turn works (v1 may simply ignore the press during Speaking — that is acceptable if documented, but it must not wedge the session).
-6. Long session: leave the Dot + bridge running overnight; confirm it still answers in the morning, tokens rotated, no reconnect storm, no memory growth that matters.
-7. Unpair / re-pair drill: unpair from the Muse app, confirm the backend deletes pairing and logs clearly, then re-pair and confirm it recovers. This is the drill you will need when a token is revoked.
-8. **Acceptance (all must pass):** the Dot answers Bradley's own Muse (not a generic LLM) by voice, with his conversation context, in a single turn, repeatedly, after a reboot of both Dot and bridge, with mute respected and no audio streaming while idle.
-
-### Phase 6 — Deploy, run, and maintain
-
-1. Merge the feature branch to `main` (squash or rebase, clean history, no secrets in the diff — check `git diff` for `.env`, `config.local.toml`, `muse.json`, `pairing.json`, tokens, LAN IPs, hostnames).
-2. Tag a release if upstream's `release.yml` pattern is followed (x86_64 + aarch64-musl artefacts); otherwise document the manual build + `dotdot deploy` flow in the README.
-3. Bridge host: systemd user service, `Restart=on-failure`, logs to journald, log rotation. Dot: OpenRC service already in the repo. Both must survive a reboot without manual steps (except re-pairing, which is by design a manual, on-device action).
-4. Maintenance: watch `buddyh/dotdot` upstream for fixes (the fork will drift — rebase or cherry-pick, do not let it rot); watch `facebookincubator/muse-gadget-sdk` for protocol changes (pairing v6, new Noise parameters, new `/chat/*` endpoints — any of these can break the Rust client silently, so pin the SDK snapshot you ported from and note it in the README); watch hey-muse for Muse-side changes.
-5. Rollback: keep the modular-pipeline config working. Rolling back from Muse to modular-pipeline is a config change (`backend = "modular-pipeline"`) + redeploy, no re-flash. Rolling back the Dot to Fire OS is the Phase 1 backup + stock-restore path — only if Nura itself is abandoned.
-
-### Phase 7 — Stretch (only after Phase 5 passes)
-
-- **Realtime voice** (`/api/voice/dictation` or `musegadget voice-call` semantics, 24 kHz, live streaming, barge-in, end-call handling). Lower latency, more conversational, but a second protocol to port and test. Do not start it until the voice-note version is boringly reliable.
-- **Device commands** beyond the v1 allowlist (timers, alarms, volume, radio — the hey-muse `echo.*` set), each implemented as a real local action on the Dot/bridge, not as a prompt trick. A timer that Muse *says* it set but did not set is worse than no timer.
-- **A second Dot** in another room, with its own `device_id` / pairing and a shared bridge, if the first one earns it.
-- **"Hey Muse" wake-word tuning** with real household data (threshold/score, false-wake log, per-room performance).
-
+All timings are config settings (Appendix A). The new `Thinking` session state maps to `act_thinking` on the ring, counts as active for the microphone and as activity for the idle watchdog. The satellite and backend ship in the same binary, so there is no version skew.
 
 ---
 
-## 4. Implementation route — the decision Phase 3 must make
+## 4. Milestones
 
-There are three honest ways to put Muse on the bridge. Pick one after the spike; do not mix them in v1.
+Two tracks run in parallel: **hardware (H)** and **software (M)**. They meet at First Light in M5. Sizes: S ≈ 1–2 focused days, M ≈ 3–4, L ≈ 5+.
 
-| Route | What it is | Pros | Cons | When to pick it |
-|---|---|---|---|---|
-| **A. Native Rust backend** (the plan's default) | Port the Muse client (Noise, protobuf, pairing, session) to Rust inside `dotdot`, new `backends/muse.rs`. | Cleanest: one binary, one config, one service, no extra process, full control of the turn flow and LED states. | Most work; no Rust SDK; pairing is the hardest sub-task; protocol drift breaks you silently. | Spike 3A/3B both work, and you want a maintainable, single-binary result. |
-| **A2. Native Rust, pairing borrowed** | Same as A, except pairing is done *once* with hey-muse's Go `musepair` (or the Python SDK's `musegadget pair`) and the resulting pairing file is imported. Rust implements only the steady-state client. | Removes the hardest sub-task (BLE GATT + protocol v5) from the Rust port. Re-pairing is rare, so a Go/Python tool for that one step is acceptable. | Two tools to keep; the imported pairing format must be understood and kept in sync; re-pairing needs the other tool on hand. | **Recommended if the spike shows the steady-state client is straightforward but BLE pairing in Rust is not.** This is the pragmatic default. |
-| **B. Python sidecar backend** | Run the official Python Linux SDK (`musegadget`) as a second service on the bridge host; `dotdot`'s Muse backend shells out / talks to its local socket to send a voice note and collect the reply text, then TTSes it in Rust. | Fastest to a working demo; the protocol is maintained by Meta, not by you; token rotation, reconnect, and pairing are already solved. | Two services, two languages, two failure modes; the Python SDK is text-only, so the voice-note graft (ESP32 flow) still has to be written — in Python, against `LinkSession`; the Dot's LED/state mapping is split across processes. | Spike shows the native port is fighting back, or you want a working Muse Dot this week and are willing to live with a sidecar. |
-| **C. Go sidecar / Go port** | Reuse hey-muse's Go Muse client (already a working voice-note client) as a sidecar, or port its Go code to the bridge. | The only reference implementation that already does *voice* turns end-to-end, with pairing, in a compiled language. | hey-muse is a Show 5 project, tested on one device, Oct 2026; its Muse code is a port of an older SDK snapshot — verify it against the current SDK before trusting it; still a second process unless you rewrite `dotdot` in Go (do not). | Spike 3A works cleanly and 3B does not, and you are comfortable maintaining a Go sidecar. |
+### Before you start (you, about 30 minutes)
 
-**Not recommended:** (i) pointing `modular-pipeline` at Muse — there is no OpenAI-compatible Muse endpoint; (ii) running the official Linux SDK *on the Dot* — the Dot is a 2016 MT8163 running Alpine/musl with a tiny persist partition, and the SDK expects a Pi-class Linux box with Bluetooth and Python 3.9+; (iii) a TECHO5 Dot + hey-muse port — that would mean porting the *whole* Dot firmware path to a different OS (TECHO5 Dot is Home Assistant-only as shipped, and its Muse support is Show-only), when `dotdot` already gives you the Dot side for free.
+- [ ] Muse app: Settings > Devices > Developer mode > **Allow community devices**.
+- [ ] Create an SDK token at <https://gadgets.muse.ai> (Account > SDK tokens) and read the Gadget SDK Terms. The token (`mgst_…`) goes only into the Dot's `.env` (mode 600). Never in git, chat, screenshots or TOML.
+- [ ] Optional: a spare 2nd-gen Dot (cheap used), so a bad flash costs nothing that matters.
+- [ ] A micro-USB **data** cable, and a computer for flashing. The XDA guide recommends Linux; a live USB is enough.
 
-## 5. Unknowns — everything that must be resolved before or during the build
+### H1 — Unlock, back up, install Nura (one careful evening; the only step that can brick the Dot)
 
-Numbered so they can be closed one by one. "Unknown" means *not verified at plan time*, not *unknowable*.
+Read `installer/INSTALL.md` in `liamtw22/pmaports-biscuit` and the amonet-biscuit v2 XDA thread in full before plugging anything in.
 
-- **U1 — Dot inventory.** Does Bradley own a 2nd-gen Echo Dot (RS03QR)? How many? What Fire OS version is on it? Is it already unlocked / already running Nura, TECHO5, or anything else? *Resolves in Phase 0 step 1. Blocks Phase 1.*
-- **U2 — Stock `dotdot` health.** Does the upstream actually work end-to-end (modular-pipeline round trip) on real hardware? It was hours old when forked; there may be no public report of a successful Muse-free run. *Resolves in Phase 0. Blocks everything.*
-- **U3 — Bridge host.** Which always-on Linux machine will run the bridge? Does it have PipeWire, Bluetooth LE, and a stable LAN/Tailscale address? *Resolves in Phase 2. Blocks Phase 3 pairing if Bluetooth is needed on the host.*
-- **U4 — Muse account & VM.** Which Muse account pairs with the Dot (Bradley's personal account)? How many VMs does `fetch_vms` return, and which is the default? Does the account have any restriction on community devices? *Resolves in Spike 3A/3B.*
-- **U5 — SDK token.** Has Bradley created an SDK token at `gadgets.muse.ai`? One token covers up to 50 devices — will this Dot get its own token, or share one? Who holds the token, and where is it stored (`.env`, 0600, never committed)? *Resolves in Phase 3. Blocks pairing.*
-- **U6 — Pairing path.** Will the bridge host do BLE pairing itself (needs Bluetooth LE + BlueZ + a GATT server in Rust or Python/Go), or will pairing be done once with hey-muse `musepair` / `musegadget pair` and the pairing file imported? Does the Muse app on Bradley's phone see the bridge host's BLE advertisement? *Resolves in Phase 3. This is the single biggest implementation fork (Route A vs A2 vs B).*
-- **U7 — Voice-note flow vs realtime.** Does the voice-note flow (`/chat/stream` + `/chat/subscribe`) still work against the current Muse server, and does the realtime flow (`/voice/realtime`, `voice-call`) admit this device? The Linux SDK's realtime docs warn "a VM that doesn't support that yet ignores the offer" and "the server must admit paired devices" — admission is server-side and not guaranteed. *Resolves in Spike 3B. Decides whether Phase 7 is even possible.*
-- **U8 — TTS voice.** Which voice should speak Muse's answers? Options: OpenAI-compatible cloud TTS (e.g. `gpt-4o-mini-tts`, voice TBD — cost, latency, and voice choice are all undecided), a local voice (Piper, SVOX Pico — free, private, lower quality), or Muse's own voice if any server-side TTS ever becomes available for gadgets (today: none — "Muse doesn't speak gadget replies"). Bradley has a strong existing preference for the **Helio** voice for audiobooks; whether Helio is available as a TTS voice for this backend, and whether he wants the Dot to sound like Helio, is unasked. *Resolves before Phase 4 step 2 (TTS). Blocks the "does it sound right" acceptance, not the build.*
-- **U9 — Conversation / chat target.** Which Muse chat should Dot turns go into — the main chat, or a dedicated side chat (via `session_id`)? Main chat means Dot questions land in Bradley's primary conversation (and Muse's replies there are visible on his phone); a side chat keeps them separate but loses main-chat context. Related: should the Dot's history be the same rolling 20-message history `modular.rs` keeps locally, or should Muse's own chat history be the source of truth? *Resolves before Phase 4. Affects the turn design.*
-- **U10 — Wake word reliability.** Does `"hey muse"` detect reliably on the Dot's mic with the sherpa-onnx Zipformer model, at what threshold/score, and with what false-wake rate in Bradley's house? Open-vocabulary KWS is not the same as a trained wake word. *Resolves in Spike 3C. Does not block v1 if Action-button-only is accepted.*
-- **U11 — Utterance limits.** `modular.rs` caps an utterance at 20 s (`max_utterance_sec`). hey-muse caps a Muse voice note at 60 s. Which cap should the Muse backend use, and what happens to a turn that exceeds it (truncate, reject with an earcon, or extend the cap)? Long questions and follow-ups will hit this. *Resolves in Phase 4. Affects VAD config only.*
-- **U12 — Device commands.** Which, if any, `link.register` commands should the Dot offer in v1? Timers/alarms/volume/stop are the obvious set, but each needs a real local implementation (a timer Muse *claims* to have set is a lie). Or v1 offers **no** commands (`commands_v2: {}`) and is a pure Q&A device. *Resolves before Phase 4 step 2. Offering none is a valid v1.*
-- **U13 — Protocol drift.** The porting spec (lux-watch `PROTOCOL.md`) is extracted from an SDK snapshot cloned 2026-10-03, and the SDK is "being pushed to multiple times a day" (per the Oct 2026 guide). Has pairing, Noise, or the chat endpoints changed since that snapshot? The only way to know is to test against the live server in Phase 3 and to pin the SDK commit you ported from. *Resolves in Phase 3; recurs forever — see Phase 6 step 4.*
-- **U14 — Network path.** Is the Dot on the same LAN as the bridge, or reached over Tailscale/WireGuard? `dotdot` speaks plain `ws://` — if the path crosses an untrusted network, a TLS terminator is required. Does Bradley's home network allow the Dot and bridge to talk directly (no client isolation on the Wi-Fi)? *Resolves in Phase 1 step 7 / Phase 2.*
-- **U15 — Who hears it.** The Dot is a shared-room speaker. Muse's replies will be spoken aloud, and Dot questions will appear in Bradley's Muse chat (see U9). Is there anything Muse should *not* say aloud (messages, calendar details, anything from other chats)? There is no per-device content filter in the SDK — the only controls are the chat target (U9) and what Bradley asks. *Resolves by Bradley's decision, not by code. Worth a conscious answer before the Dot goes in a shared room.*
-- **U16 — Upstream `dotdot` maintenance.** Is `buddyh/dotdot` actively maintained, and will the fork accept (or need) upstream fixes? If upstream goes quiet, Bradley's fork becomes the maintainer. *Resolves by watching the repo for a week after Phase 0.*
+1. Confirm the model: RS03QR on the base (codename `biscuit`). Dot 3rd gen and later are not supported.
+2. Download the four release zips and check them against the release's `SHA256SUMS`.
+3. Unlock with amonet-biscuit v2: hold Action while plugging in power (green light), run `fastbrick.sh`, wait for `Exploit most likely successful!` and TWRP (white light).
+4. Flash Fire OS 6 **twice** (once per slot). Tested build: `update-kindle-biscuit_puffin-NS6574_user_7623_0013121734532.bin` (6.5.7.4, SHA256 `64ab6d2dd85f8093abdd62c275d229c7e9fdd68e4d46892b48bdbd1d100d46d8`). Don't skip it: Nura takes the Wi-Fi, Bluetooth and microphone firmware and the speaker curve from it. **Keep Fire OS off Wi-Fi** (an Amazon update can re-lock the bootloader).
+5. Back up: `adb push amazon-biscuit-backup.zip /tmp/` then `adb shell twrp install /tmp/amazon-biscuit-backup.zip`. Pull `biscuit-backup` off the Dot to **two** places, then `adb shell touch /sdcard/biscuit-backup/<serial>/COPIED`. The install refuses to run without `COPIED`, and this backup holds factory calibration that exists nowhere else.
+6. Install: push `pmos-amazon-biscuit-vX.Y.zip` to **`/tmp`** (not `/sdcard`), `twrp install`, about 5 minutes, don't unplug.
+7. Set up: join the `biscuit-XXXX` Wi-Fi, open `http://192.168.4.1/`, create your account (the pre-setup login `user`/`147147` must not survive). Prefer a **5 GHz** network. Give the Dot a DHCP reservation.
+8. In the settings page (`http://<name>.local:8080`): leave the optional **voice assistant app off**. Add your SSH key and disable password login.
+9. **Gate:** Nura boots, plays sound, ring and buttons respond, and the Dot is back on Wi-Fi after a reboot and after a power pull. If it bricks or boot-loops, recover with the backup and the restore zips; don't continue on a sick Dot.
 
-## 6. Biggest obstacles — ranked
+### M1 — Repo groundwork (S)
 
-1. **O1 — The Muse client does not exist in Rust, and pairing is the hard half of it.** Noise XX + protobuf framing + `fetch_vms` + token rotation is a substantial, exacting port (the Python SDK is thousands of lines across `noise/`, `link_client.py`, `ble_setup.py`, `pairing.py`, `service.py`). BLE pairing (protocol v5, P-256 ECDH, transcript hash, AES-GCM records with strict sequential counters) is a second protocol on top. A single wrong byte — the big-endian nonce construction, a field number, a counter — and the handshake fails with no useful error from the server. **Mitigation:** Route A2 (borrow pairing from hey-muse/Python once, port only the steady-state client), byte-for-byte test vectors from lux-watch before going live, and the Phase 3 spike to prove the flow exists before writing any of it.
-2. **O2 — Upstream `dotdot` is days old and unproven.** The entire Dot side — Nura kernel, mic hub, ring, PipeWire, the satellite daemon — is community code that has had almost no time to be tested by anyone. A bug in the satellite or in Nura's audio path will look exactly like a Muse bug, and vice versa. **Mitigation:** Phase 0 proves stock `dotdot` first, with a backend that has nothing to do with Muse, so the two failure domains are separated.
-3. **O3 — The Dot install can brick the device.** amonet is a bootrom exploit; repartitioning is irreversible without the backup; an interrupted flash, a wrong Fire OS build, or a Wi-Fi update re-locking the bootloader are all real, documented failure modes. **Mitigation:** use a spare Dot if possible; read the whole INSTALL.md first; verify SHA256s; make the backup and copy it to two places before installing; keep Fire OS off Wi-Fi; never rush the flash.
-4. **O4 — No screen, no feedback channel.** The Dot has no display. Setup, pairing status, errors, and Muse's replies are all communicated through a 12-LED ring, earcons, and speech. Debugging a failed pairing or a failed Noise handshake on a headless device, over SSH, with only ring states to show the user, is slow. **Mitigation:** make the bridge log verbose and structured (what step failed, with the server's error, not just "auth failed"), and make the ring states unambiguous (Listening vs Speaking vs Error must be distinguishable at a glance).
-5. **O5 — Latency will disappoint if it is compared to Alexa.** hey-muse measured 7–11 s end-to-end on a Show 5, most of it Muse thinking. The voice-note path adds upload + transcribe + subscribe + TTS on top. A 10–15 s answer is the *expected* behaviour, not a bug, and long Muse answers will take longer to speak than to think. **Mitigation:** set the expectation in the plan and in the README; consider a "thinking" earcon / ring state so the user knows the Dot heard them; do not try to fix latency by truncating answers.
-6. **O6 — Protocol drift.** Meta can change pairing, Noise parameters, or the chat endpoints at any time, with no notice to a Rust port that is not theirs. The SDK is under active development. A working Muse Dot can break overnight through no fault of the fork. **Mitigation:** pin the SDK snapshot, watch the upstream repo, keep the modular-pipeline backend as a working fallback (Phase 6), and keep the Muse client isolated in one module so a protocol change is a contained fix.
-7. **O7 — TTS quality decides whether it feels like Muse.** Muse returns text; the voice is entirely the builder's choice. A bad TTS voice (robotic Pico, or a cloud voice that does not match Bradley's expectation) will make a correct system feel wrong, and a cloud TTS adds cost and latency per turn. **Mitigation:** decide the voice early (U8), test it on the real Dot speaker (not headphones), and keep the TTS provider/voice as config so it can be changed without rebuilding.
-8. **O8 — The bridge host must be always-on and on the LAN.** If the bridge is a laptop that sleeps, the Dot is a paperweight. If it is a VM that reboots hourly (like this VM), the Dot will flap. The host choice (Phase 2) is a real infrastructure decision, not a detail.
-9. **O9 — Privacy: a microphone in a room, attached to a personal agent.** The Dot's hardware mute is a hard gate and `dotdot` enforces it, but once a turn starts, audio goes to Meta's Muse VM, the transcript and reply live in Bradley's Muse chat, and the reply is spoken aloud. A false wake (U10) in a private conversation is a real, if small, exposure. **Mitigation:** hardware mute respected and tested (Phase 5 step 4), wake word off by default in the SDK's own design and only enabled deliberately here, no idle streaming (verified in Phase 0), and a conscious answer to U15 before the Dot goes in a bedroom or shared space.
+- Point `dotdot deploy` (`src/bridge/deploy.rs`) at this fork's releases. Make the fork's `release.yml` publish the aarch64 musl build.
+- **`dotdot run`**: bridge on 127.0.0.1 plus satellite in one process, with an ephemeral token. New OpenRC service `dotdot` (keep `dotdot-satellite` for bridge-host mode). Teach `deploy` to ship the full config, not only the `[satellite]` section.
+- **`loopback` debug backend**: each utterance is played back to you. Proves the Dot's audio path with no cloud service.
+- **`SessionState::Thinking`** end to end: protocol, ring (`act_thinking`), watchdog activity.
+- `NOTICE` file for Apache-2.0 code ported from the SDK, and the header convention for ported files.
+- `docs/MUSE.md` skeleton with the pinned SDK commit. A `MUSE_SDK_COMMIT` constant that the vector tests check.
 
-## 7. Security & privacy rules for the build
+### H2 — Bring up `dotdot` on the Dot with no cloud at all (half a day; needs H1 + M1)
 
-- **Secrets:** `MUSE_SDK_TOKEN` (`mgst_…`), device tokens, `DOTDOT_TOKEN`, TTS/STT/LLM API keys — in `.env` / environment only, `chmod 600`, never in TOML, never in git, never in an issue, screenshot, or log line. Pairing file (`pairing.json` / `muse.json`) is 0600, atomic write, and gitignored. Rotate the `DOTDOT_TOKEN` when the Dot is deployed to a new network.
-- **Network:** bridge on LAN / Tailscale only. No port-forwarding of 8765. If the Dot and bridge are ever separated by an untrusted network, terminate TLS in front of the bridge (Caddy/nginx) and set `bridge.host = "127.0.0.1"`.
-- **Muse's reach:** the bridge host must **not** offer `system.run`, `file.read`, `file.write`, or any shell/file command to Muse. v1 offers either no commands or a small, explicit `echo.*` allowlist (timers, alarms, volume, stop), each with a real local implementation. A command Muse can invoke is a command that can be invoked by anyone who can speak to the Dot.
-- **Mute is a hard boundary:** hardware mute gates the mic in the satellite *and* is propagated to the backend. Test it (Phase 5 step 4). Do not add a software "unmute" path.
-- **No idle audio:** the satellite streams only after a local trigger (button or on-device wake word). Verify by watching bridge logs during an idle hour in Phase 0 — zero uplink frames.
-- **Pairing:** only on a trusted network, only when started on the device, 10-minute window. Community pairing has no MITM protection; do not pair on hotel / public Wi-Fi.
-- **Logs:** never log token bytes, pairing file contents, audio, transcripts, or Muse replies at a level that leaves the host. Debug logs stay on the bridge host.
+1. `dotdot deploy`, then `dotdot satellite check` on the Dot.
+2. `backend = "loopback"`: press Action, say a sentence, hear it played back. Confirms the mic hub, VAD, speaker, ring, button, mute, PipeWire and CPU pinning.
+3. Wake word: sherpa-onnx with `wake_word_phrase = "hey muse"` (config only). Start a false-wake log (Appendix C).
+4. Record: the stock earcon names to use (wake, thinking, error), the volume control path, CPU and RAM use with the wake word running.
+5. Leave it idle for an hour: **zero uplink frames**.
+6. **Gate:** loopback works from the button and the wake word; mute keeps the mic shut; everything survives a reboot. Any later failure is then a Muse problem, not an audio problem.
 
-## 8. Decisions needed from Bradley (before Phase 4)
+### M2 — Muse protocol core, proven offline (L)
 
-1. Which Dot (U1) — and is a spare acceptable, or is this *the* Dot?
-2. Which bridge host (U3) — Pi, mini PC, existing server, or Windows/WSL?
-3. SDK token (U5) — create one at `gadgets.muse.ai`, or reuse an existing one?
-4. Chat target (U9) — main chat or a dedicated side chat for the Dot?
-5. TTS voice (U8) — cloud (which provider/voice?) or local? Does he want it to sound like Helio?
-6. Wake word (U10) — is Action-button-only acceptable for v1 if "Hey Muse" is unreliable?
-7. Device commands (U12) — none in v1, or timers/alarms/volume/stop?
-8. Room (U15) — where does the Dot live, and is spoken-aloud Muse content okay there?
-9. Route ( §4 ) — native Rust (A), native with borrowed pairing (A2, recommended), or a sidecar (B/C)? This is decided *after* the Phase 3 spike, not before it.
+New module tree `src/muse/` (Appendix B maps each file to its SDK source):
+- `proto.rs` (protobuf varint codec), `framing.rs` (chunking and reassembly), `envelope.rs` (service envelope), `noise.rs` (Noise XX initiator using `snow`, hand-rolled with `x25519-dalek` + `aes-gcm` + `hkdf` only if `snow` fails conformance), `transport.rs` (stream multiplexing, buffered requests, streaming request and response bodies, resets), NDJSON and length-prefixed control framing.
+- **Golden vectors:** `tools/muse-vectors/` is a small script that runs against a checkout of the pinned SDK and writes JSON vectors to `tests/vectors/muse/`: protobuf frames, envelope encodings, chunk splits, and a Noise handshake transcript with fixed keys. Rust unit tests check byte equality.
+- **Conformance harness:** `tools/muse-fakevm/` runs the SDK's own fake VM (built on its `NoiseXXResponder`, from `linux/tests/test_link_client.py` and `test_streaming.py`) as a local WebSocket server. A Rust integration test connects, does the handshake, opens the control stream, registers, sends a chat request, holds a subscribe stream and resets a stream. It runs as a separate CI job (Python + pinned SDK checkout), so the default `cargo test` needs nothing extra.
+- **Gate:** every vector byte-equal and conformance green. No live Muse attempt before this.
 
-## 9. Effort estimate (rough, in focused work — not calendar time)
+### M3 — Muse link service (M)
 
-| Phase | Estimate | Notes |
+- `api.rs`: `fetch_vms`, token refresh, VM selection, the SDK's same-origin redirect rule, User-Agent `dotdot/<version>`.
+- `state.rs`: `identity.json`, `pairing.json` (same field names as the SDK, so a pairing made by Meta's own tool can be imported when debugging) and `dot.json` (the Dot chat id, a UUID v4 created once). Directory 700, files 600, atomic write + fsync + rename.
+- `service.rs`: connect loop, backoff, token rotation at 3 h, the outcomes (closed, auth rejected, forbidden, unpaired), and a **clock gate**: don't connect while the clock reads earlier than 2026; log that once.
+- `link.rs`: register, invoke dispatch, `device.guide`, the Muse's name (`GET /api/gadget/me`), chat, subscribe, TTS.
+- `turn.rs`: port of `MuseTurn` and `ReplayScope`, with the SDK's `tests/test_muse_turn.py` cases ported as table tests.
+- CLI: `dotdot muse status | unpair | ask "<text>" | ask --wav question.wav --out reply.mp3` (the last one is a whole voice turn without the mic, for debugging).
+- **Gate:** conformance covers token rotation, reconnect, unpaired and invoke.
+
+### M4 — Native pairing over Bluetooth (L, can start alongside M3)
+
+- `pairing/crypto.rs` (v5, with `p256`, `hkdf`, `aes-gcm`, `sha2`), `pairing/framing.rs`, `pairing/setup.rs` (`get_device_info`, hello, encrypted records, client-finished, `wifi_scan` reporting the network the Dot is already on, `provision_v2` → verify with `fetch_vms` → save, unpair), `pairing/gatt.rs` (BlueZ over D-Bus with `bluer`: the GATT app, plus an LE advertisement with manufacturer data `0xFFFF` as the paired flag).
+- `dotdot muse pair [--force]`: opens a 10-minute window, prints the BLE name, shows a pairing animation on the ring, ends on success or timeout.
+- BlueZ MTU: `dotdot satellite check` reports whether `/etc/bluetooth/main.conf` has `[GATT] ExchangeMTU = 256`. Nura manages that file, so changing it is a step you approve, not something deploy does silently.
+- Tests: `link_pairing_v5.json` vectors; the setup-command state machine against a fake transport.
+- **Fallback** if the Dot's GATT server won't cooperate: run the same `dotdot muse pair` (x86_64 build) on any Linux machine with Bluetooth, and `dotdot deploy` copies `identity.json` and `pairing.json` to the Dot. The device token isn't tied to the radio.
+- **Gate:** vectors pass and the Muse app pairs with the Dot (or with the fallback machine).
+
+### M5 — Q&A turns in Muse's voice → **First Light** (M; needs M3, M4, H2)
+
+- `src/backends/muse.rs`: the `VoiceBackend`, with the §3 state machine. Reuses `UtteranceVad` and `wrap_pcm_as_wav`.
+- MP3 decode with `symphonia` (pure Rust), and a windowed-sinc resampler to 16 kHz (the current linear one aliases from 44.1 kHz). Paced downlink as in `modular.rs`. A per-message TTS queue. Cancel = stream reset.
+- `[backends.muse]` config (Appendix A), `config.example.toml`, and its parse test.
+- First Light, on the Dot, in order: `dotdot muse pair` → `dotdot muse status` shows "registered" → `dotdot muse ask "hello"` (text) → `ask --wav` → a full spoken turn from the Action button → from "Hey Muse".
+- **If the server refuses `tts-stream` for gadget tokens (U1):** make M8 (realtime calls, also Muse's voice) the main path. Local or third-party TTS only if both are refused, and only with your sign-off.
+- **Gate:** acceptance tests A1–A6 (§6).
+
+### M6 — Things Muse can do on the Dot (S–M)
+
+A small allowlist, each backed by real local code. A timer Muse claims to have set but didn't is worse than no timer.
+- `dot.stop` (stop speaking or ringing), `dot.get_volume` / `dot.set_volume` (Nura's audio control), `dot.timer_start` / `dot.timer_list` / `dot.timer_cancel` (survive reboots, ring plus stock alarm sound, Action button silences), `dot.alarm_set` / `dot.alarm_list` / `dot.alarm_delete` (need a sane clock), and `device.guide`.
+- The guide tells Muse the facts: a speaker and microphone with no screen; 12-LED ring; Action, volume and mute buttons; mute can't be overridden; replies are spoken aloud, so keep them short.
+- The `dot.` prefix avoids Amazon's "echo" trademark. Names are final in M3.
+- Works whether or not a question is in progress, so "set a 10-minute timer on the Dot" from the Muse app on your phone works too.
+- **Gate:** every command works from the app and by voice; Muse can't do anything outside the list.
+
+### M7 — "Hey Muse" wake word (S–M; can start right after H2)
+
+1. sherpa-onnx with the phrase "hey muse" (already running from H2). Tune threshold and score from the false-wake log.
+2. Meta's trained model: build `libmuse_wakeword.so` for aarch64 musl in the same Alpine container as the release build. Add `wake_word_engine = "muse"`, loaded with `libloading` the way `wakeword.rs` loads sherpa-onnx. Check the model's attribution and licence (`esp32/components/muse_wakeword/models/ATTRIBUTION.md`) before shipping the `.so` in releases; otherwise build it on deploy.
+3. Pre-roll: the wake worker keeps the last second of `assistant.sock` audio and hands it to the uplink after a detection, so "Hey Muse, what time is it" in one breath works. Pre-roll is only ever sent after a local detection.
+4. **Gate:** whichever engine does better in your house: at least 9/10 caught in a quiet room, at most one false wake a day.
+
+### M8 — Realtime voice calls (L)
+
+- Port `voice_call.py` and `voice_gate.py` (about 1,150 lines) to `src/muse/voice_call.rs`, checked against `realtime_voice.json`.
+- Mic 16 → 24 kHz, Muse audio 24 → 16 kHz, 960-sample frames. Half-duplex first; full duplex (interrupting Muse) if Nura's echo cancellation on `call.sock` is good enough (measure it).
+- `mode = "realtime"` in config. Whether the call's `thread_id` can be the Dot chat is open (U5).
+- If P1 shows the server doesn't admit community devices to realtime calls, M8 waits.
+- **Gate:** the M5 acceptance tests plus interrupting Muse mid-answer.
+
+### M9 — Hardening, docs, release (S)
+
+- Soak and failure drills: A7–A11 in §6.
+- Docs: README (a Muse section), `docs/MUSE.md` (setup, pairing, troubleshooting), `docs/SECURITY.md` (Muse tokens on the Dot), `CONTRIBUTING.md` (new dependencies, the vector and conformance jobs).
+- Release `v0.2.0` from the fork.
+- Offer the generic pieces (loopback backend, Thinking state, `dotdot run`) upstream to `buddyh/dotdot`.
+
+### P1 — Optional server-policy probe (about 1–2 hours, any time after you have an SDK token)
+
+Two questions only a live server can answer, which decide M5's and M8's path: does Muse serve `tts-stream` to community gadgets (U1), and does it admit them to realtime calls (U2)?
+- On any Linux machine with Bluetooth (the live USB used for flashing works), read and run Meta's `linux/install.sh`, pair it as a throwaway gadget, then run a short script (kept in `docs/MUSE.md`) that calls `send_voice(..., output_modality="voice")` and `stream_tts`, plus `musegadget voice-call --in-wav q.wav --out-wav r.wav`.
+- Afterwards remove the throwaway device in the Muse app and run `install.sh --uninstall --purge`.
+- Skipping it is fine. First Light answers the same questions; the only cost is that M5's voice path might change late.
+
+---
+
+## 5. Order and rough effort
+
+| Item | Needs | Size | Focused days (rough) |
+|---|---|---|---|
+| H1 Nura install | — | one evening | 0.5 |
+| M1 groundwork | — | S | 1–2 |
+| H2 bring-up | H1, M1 | — | 0.5 |
+| M2 protocol core | M1 | L | 4–6 |
+| M3 link service | M2 | M | 3–4 |
+| M4 pairing | M2 (crypto can start earlier) | L | 3–5 |
+| M5 Q&A turns, First Light | M3, M4, H2 | M | 2–3 |
+| M6 commands | M5 | S–M | 2–3 |
+| M7 wake word | H2 | S–M | 1–3 |
+| M8 realtime calls | M5 | L | 5–8 |
+| M9 hardening and release | all | S | 2 |
+
+- **Critical path:** M1 → M2 → M3 + M4 → M5. Hardware (H1, H2), wake word (M7) and the probe (P1) run beside it.
+- **A Q&A Muse Dot you can use daily:** about 2½–3½ weeks of focused work. **Everything, including realtime calls:** about 4–6 weeks.
+- About 7,000 lines of Python are in scope, which should come out as roughly 5,000–7,000 lines of Rust plus tests. These are estimates, not promises. M2's conformance results are what turn the range into a number.
+
+## 6. Acceptance tests
+
+| # | Test | Pass |
 |---|---|---|
-| 0 — Prove stock `dotdot` | 0.5–1 day | Excludes the flash itself. |
-| 1 — Nura install | 2–4 hours, one evening | Mostly waiting and reading. Brick risk, not time risk. |
-| 2 — Bridge host | 2–4 hours | Longer if a new Pi/mini PC must be bought and set up. |
-| 3 — Muse spike (3A+3B+3C) | 0.5–1 day | The highest-value day in the plan. |
-| 4 — Native Rust backend | 1–3 days (good case) / 1–2 weeks (bad case) | The range is almost entirely O1. |
-| 5 — Acceptance testing | 0.5–1 day | Including the overnight soak. |
-| 6 — Deploy & docs | 0.5 day | |
-| **Total, good case** | **~4–6 focused days** | Plus the Dot flash evening. |
-| **Total, bad case** | **~2–3 weeks** | If the Noise/pairing port or stock `dotdot` fights back. |
+| A1 | 10 real questions from the button | Muse answers in its voice. Median from end of speech to first audio ≤ 8 s, 90th percentile ≤ 15 s (hey-muse measured 7–11 s to the *end* of the answer on a Show 5) |
+| A2 | A follow-up question in the 5 s window | Muse uses the earlier question's context |
+| A3 | "Hey Muse" ×10 quiet, ×10 with TV or talking | ≥ 9/10 quiet; misses and false wakes logged |
+| A4 | Mute during a turn and while idle | Zero uplink frames, red LED, ring doesn't override it |
+| A5 | Button during thinking and during speaking | Stops cleanly; the next turn works |
+| A6 | Wi-Fi off mid-turn; Muse unreachable | Error sound within 10 s; recovers by itself when the network returns |
+| A7 | 72 h soak | Still answers; token rotated at least 20 times; no reconnect storm (≤ 1 connect a minute sustained); memory flat |
+| A8 | Pull the power | Comes back, waits for the clock, reconnects without re-pairing |
+| A9 | Remove the Dot in the Muse app | Dot logs it, deletes the pairing, ring shows "needs pairing"; `dotdot muse pair` recovers |
+| A10 | Every allowlisted command, from the app and by voice | Each does the real thing; nothing outside the list works |
+| A11 | One idle hour | Zero uplink frames; the Muse link carries no audio |
 
-These are not promises. The spike (Phase 3) is what turns the range into a number.
+## 7. Security and privacy
 
-## 10. Definition of done (v1)
+- **Secrets on the Dot.** `/var/lib/dotdot/muse/` (700, root): `identity.json`, `pairing.json` (device tokens) and `dot.json`, all 600. `MUSE_SDK_TOKEN` in `/var/lib/dotdot/.env` (600), needed for pairing and every token refresh. Never in TOML, git, logs or command-line arguments; deploy streams secrets over SSH stdin, as it does today.
+- **If the Dot is lost or sold:** remove it in the Muse app (that revokes its device tokens) and rotate the SDK token at gadgets.muse.ai. Before selling it, `dotdot muse unpair` and wipe `/var/lib/dotdot`.
+- **No network exposure.** In `dotdot run` the bridge listens on 127.0.0.1 only with a per-boot token; `dotdot` opens no LAN port. SSH keys only, Nura's default password gone at setup.
+- **Muse's reach** is the M6 allowlist and nothing else: no shell, no file access. Commands can't open the microphone or change mute. The device guide and display name hold no secrets.
+- **Microphone.** Opens only after a local trigger; mute is enforced by Nura in software (mic ADCs off) and by `dotdot`. Test it (A4, A11).
+- **Pairing.** Community pairing has no protection against an active man-in-the-middle. Pair at home, in the 10-minute window you opened yourself.
+- **TLS.** rustls with built-in Mozilla roots; no verification bypass; the clock gate stops a 2010 clock from turning into confusing TLS errors.
+- **Logs.** Never tokens, audio, transcripts or reply text at info level. Debug text logging is opt-in and stays on the Dot (tmpfs).
+- **Said out loud.** Whatever Muse says is audible in the room. The dedicated chat keeps Dot traffic out of your main chat, but Muse's memory spans chats, so it can still mention personal things when asked. Decide where the Dot lives with that in mind.
+- **Licences.** SDK code is Apache-2.0: ported files keep its notice and are listed in `NOTICE`. The SDK token comes with Meta's Gadget SDK Terms.
 
-- [ ] Stock `dotdot` (modular-pipeline) round trip works on the real Dot (Phase 0 gate passed).
-- [ ] Dot is on Nura, backed up twice, and on the same network as the bridge (Phase 1 gate passed).
-- [ ] Muse backend is merged to `main` in `dsenginr/echo-assistant`, `cargo fmt` / `clippy -D warnings` / `cargo test` green, README + SECURITY.md updated, no secrets in the diff.
-- [ ] The Dot answers Bradley's own Muse by voice, in a single turn, from the Action button (and from "Hey Muse" if Spike 3C passed), with Muse's conversation context, repeatedly, after a reboot of Dot and bridge.
-- [ ] Hardware mute is respected; no audio streams while idle; the ring shows Listening / Speaking / Error unambiguously.
-- [ ] A turn that Muse cannot answer fails with an Error state and a spoken/logged reason, not a hang.
-- [ ] Rollback to modular-pipeline is a config change, verified once.
-- [ ] The plan's unknowns U1–U16 are each marked resolved (with the answer) or explicitly deferred, in the repo.
+## 8. Unknowns
 
-## Appendix A — Config sketch (proposed, not final)
+**Closed by the SDK and Nura review (2026-12-11):**
+- C1 Muse can speak gadget replies itself (voice output mode + `tts-stream`). Whether it will for a community gadget is U1.
+- C2 Control stream is `/api/gadget/control` on the Gadget service.
+- C3 Node id is `gadget-` + 6 hex digits, stored with the pairing.
+- C4 The Noise nonce is standard; `snow` should work.
+- C5 The Dot's Bluetooth can advertise over LE.
+- C6 No bridge host needed.
+- C7 Nura's volume control and earcon tool (§1.3).
+
+**Open:**
+
+| # | Question | Answered in | If the answer is bad |
+|---|---|---|---|
+| U1 | Does Muse serve `tts-stream` to community gadget tokens? | P1 or First Light | Realtime calls (M8) become the main path |
+| U2 | Are community gadgets admitted to realtime calls? | P1 | M8 waits; Q&A only |
+| U3 | Does a BlueZ GATT server work on Nura next to its own Bluetooth features, and with the MTU setting? | M4 | Pair on another Linux machine and deploy the files |
+| U4 | Does `device: "mcu-wearable"` give good spoken answers, without dropping speech it thinks isn't for it? | M5 | Turn the hint off (config) |
+| U5 | Can a realtime call's `thread_id` be the Dot chat? | M8 | Calls go to a call thread; Q&A stays in the Dot chat |
+| U6 | MP3 sample rate and bitrate from `tts-stream` | M5 | Only affects resampler settings |
+| U7 | Is Nura's echo cancellation good enough to interrupt Muse? | M8 | Half-duplex only |
+| U8 | CPU and RAM headroom with wake word, link and MP3 decode all running | H2, M5 | Drop sherpa threads to 1, or use Meta's lighter detector |
+| U9 | "Hey Muse" reliability in your house | M7 | Button only, or raise the threshold |
+| U10 | SDK protocol changes after the pinned commit | Every SDK bump | Re-run vectors and conformance; fixes stay inside `src/muse/` |
+| U11 | Is `buddyh/dotdot` maintained? | Ongoing | The fork maintains itself |
+
+## 9. Risks, ranked
+
+1. **Server policy** (U1, U2) is Meta's, not ours. *Mitigation:* the P1 probe early; two independent Muse-voice paths.
+2. **Bricking the Dot in H1.** *Mitigation:* the careful steps, the backup in two places, a spare Dot.
+3. **One wrong byte in the port fails silently** against the live server. *Mitigation:* vectors and the SDK's own fake VM before any live attempt; logs that name the failed step.
+4. **Bluetooth on Nura** for pairing. *Mitigation:* the fallback pairing machine.
+5. **Protocol drift** in a fast-moving SDK. *Mitigation:* pinned commit, Muse code isolated in `src/muse/`, a CI vector job, watching the SDK repo.
+6. **Nura is experimental** (release-candidate kernel, two units tested). *Mitigation:* the H2 loopback gate separates audio problems from Muse problems.
+7. **Latency expectations.** Expect 5–15 s, not Alexa speed. *Mitigation:* the Thinking ring and per-message speech start; realtime calls in M8.
+8. **Clock after power loss.** *Mitigation:* the clock gate and test A8.
+
+## 10. Definition of done
+
+**v1 (through M7):**
+- [ ] The Dot runs Nura, backed up in two places, with the voice app off.
+- [ ] `dotdot` with the Muse backend is merged to `main`; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and the conformance job are green; no secrets in the diff.
+- [ ] "Hey Muse" and the Action button both get answers from your own Muse, in Muse's voice, in the Dot chat, with follow-ups.
+- [ ] A1–A11 pass and are recorded in the test log.
+- [ ] Docs updated; release `v0.2.0` published from the fork.
+
+**v2:** M8 realtime calls pass the M5 tests plus interrupting Muse.
+
+---
+
+## Appendix A — Config sketch (Dot, `config.local.toml`)
 
 ```toml
-# config.local.toml (secrets live in .env, never here)
-backend = "muse"
-
-[satellite]
-wake_word_phrase = "hey muse"
-# wake_word_threshold = 0.25  # tune after Spike 3C
-# wake_word_score = 1.5
+[bridge]
+backend = "muse"          # "muse" | "loopback" | the existing two
+host = "127.0.0.1"        # `dotdot run` forces loopback anyway
 
 [backends.muse]
-# Muse Gadget SDK token: env MUSE_SDK_TOKEN (mgst_...), never in TOML.
-sdk_token_env = "MUSE_SDK_TOKEN"
-# Pairing + device tokens, 0600, gitignored. Created by `dotdot muse pair`
-# (or imported from hey-muse musepair / musegadget pair — see Phase 3).
-pairing_path = "/var/lib/dotdot/muse/pairing.json"
-identity_path = "/var/lib/dotdot/muse/identity.json"
-# Which Muse chat Dot turns go into: "" = main chat, or a side-chat session id.
-session_id = ""
-# Voice-note turn limits. modular-pipeline defaults to 20 s; hey-muse allows 60 s.
+mode = "turns"            # "turns" (Q&A) | "realtime" (M8)
+state_dir = "/var/lib/dotdot/muse"
+sdk_token_env = "MUSE_SDK_TOKEN"   # value lives in .env only
+chat = "dedicated"        # "dedicated" | "main"
+display_name = "Echo Dot"
+model_id = "dotdot-echo-dot-2"      # final name chosen in M3
+model_name = "Echo Dot (2nd gen) running dotdot"
+spoken_hint = "mcu-wearable"        # "" to turn the short-answer hint off
+guide_path = ""                     # optional custom device.guide; built-in by default
+vad_rms_threshold = 450.0
+vad_silence_ms = 900
 max_utterance_sec = 30.0
-# TTS for Muse's text replies — reuse the modular TTS shape.
-tts_base_url = "https://api.openai.com/v1"
-tts_model = "gpt-4o-mini-tts"
-tts_voice = "TBD — see U8"
-tts_api_key_env = "TTS_API_KEY"
-# Commands Muse may invoke on this device. Empty = Q&A only (valid v1).
-commands = []
-# commands = ["echo.stop", "echo.set_volume", "echo.start_timer", "echo.list_timers"]
+no_speech_timeout_sec = 6.0
+follow_up_sec = 5.0
+still_working_after_sec = 20.0
+max_turn_sec = 90.0
+commands = ["dot.stop", "dot.get_volume", "dot.set_volume",
+            "dot.timer_start", "dot.timer_list", "dot.timer_cancel"]
+
+[satellite]
+enable_wake_word = true
+wake_word_engine = "sherpa"         # "sherpa" | "muse" (M7)
+wake_word_phrase = "hey muse"       # sherpa only
 ```
 
-## Appendix B — Test log template (fill in during Phases 0, 3, 5)
+## Appendix B — SDK file → Rust module map
 
-| Date | Phase | Test | Result | Time (s) | Notes |
+| SDK file (pinned commit) | Python lines | Rust module | Milestone |
+|---|---|---|---|
+| `noise/_proto.py` | 189 | `src/muse/proto.rs` | M2 |
+| `noise/framing.py` | 236 | `src/muse/framing.rs` | M2 |
+| `noise/envelope.py` | 480 | `src/muse/envelope.rs` | M2 |
+| `noise/noise_xx.py` | 599 | `src/muse/noise.rs` (`snow`) | M2 |
+| `noise/transport.py`, `streaming.py` | 506 | `src/muse/transport.rs` | M2 |
+| `link_client.py` | 1,156 | `src/muse/link.rs` | M3 |
+| `muse_api.py`, `server_hosts.py`, `tls.py` | 550 | `src/muse/api.rs` | M3 |
+| `service.py` (minus its local socket) | ~400 of 790 | `src/muse/service.rs` | M3 |
+| `identity.py`, `config.py` | 347 | `src/muse/state.rs` | M3 |
+| `muse_turn.py` | 470 | `src/muse/turn.rs` | M3 |
+| `device_guide.py`, `protocols/DEVICE.md` | 49 | `src/muse/commands.rs` | M3, M6 |
+| `pairing.py` | 490 | `src/muse/pairing/crypto.rs` | M4 |
+| `ble_setup.py`, `pair.py` | 541 | `src/muse/pairing/setup.rs` | M4 |
+| `ble_framing.py` | 83 | `src/muse/pairing/framing.rs` | M4 |
+| `ble_server.py` | 348 | `src/muse/pairing/gatt.rs` (`bluer`) | M4 |
+| ESP32 `muse_chat_session.cpp` (per-message TTS queue), `muse_chat_link.c` (voice note) | reference | `src/backends/muse.rs` | M5 |
+| `voice_call.py`, `voice_gate.py` | 1,155 | `src/muse/voice_call.rs` | M8 |
+| `wakeword.py` (C API only) | 271 | `src/satellite/wakeword.rs` (`muse` engine) | M7 |
+
+New crates to evaluate (pin versions; check each against vectors): `snow`, `p256`, `hkdf`, `aes-gcm`, `sha2`, `bluer` (needs libdbus: `apk add dbus-dev` in the Alpine build), `symphonia` (MP3 only), `uuid`. Reuse what `dotdot` already has: `tokio`, `tokio-tungstenite`, `reqwest` (rustls), `serde_json`, `base64`, `subtle`, `rand`.
+
+Not ported: `executor.py`, `fileops.py`, `commands.py` (shell and file access, deliberately excluded), `video_call.py`, `voice_video.py`, `rtc/` (no screen), `terminal_chat*.py`, `reaper.py`, the local socket half of `service.py`.
+
+## Appendix C — Test log template
+
+| Date | Item | Test | Result | Time (s) | Notes |
 |---|---|---|---|---|---|
-| | 0 | Modular round trip, Action button | | | |
-| | 0 | Wake word "hey dot", quiet | | | |
-| | 0 | Idle hour — uplink frames | | | must be 0 |
-| | 3A | `musecheck` WAV round trip | | | transcript / reply / time |
-| | 3B | Python voice-note graft | | | |
-| | 3B | `voice-call` WAV round trip | | | admitted? time? |
-| | 3C | "hey muse", quiet / background | | | hits / misses / false wakes |
-| | 5 | 10 Action-button turns | | | |
-| | 5 | Mute mid-turn / idle | | | |
-| | 5 | Overnight soak | | | still answering? tokens rotated? |
-| | 5 | Unpair / re-pair drill | | | |
+| | H2 | Loopback from button | | | |
+| | H2 | Loopback from "hey muse" (sherpa) | | | |
+| | H2 | Idle hour: uplink frames | | | must be 0 |
+| | H2 | CPU / RAM with wake word | | | |
+| | P1 | `tts-stream` for a community gadget | | | status code |
+| | P1 | Realtime call admitted? | | | |
+| | M5 | First Light: text, WAV, button, wake word | | | |
+| | M5 | A1 ×10 | | | median / p90 |
+| | M7 | False wakes per day, per engine | | | |
+| | M9 | A7 72 h soak | | | rotations, reconnects, RSS |
+| | M9 | A8 power pull, A9 unpair drill | | | |
+
+## Appendix D — Corrections to `Muse_reference.md`
+
+Checked against SDK commit `32258a9`. The reference is otherwise a good source list.
+
+- §3.3, §8.1 (§5), §10 ("Muse → gadget audio: Nothing") and §14: **outdated.** A voice-mode reply can be fetched as MP3 from `/api/voice/tts-stream` (`link_client.py` `stream_tts`). The ESP32 comment predates it.
+- §3 intro ("the Python Linux SDK is text-only for chat"): **wrong.** `LinkSession.send_voice()` sends WAV voice notes.
+- §8.1 and §10 (Noise nonce "deviates from the spec"): the big-endian counter **is** the Noise spec for AES-GCM.
+- §10 and §14 (control path and node-id prefix): **resolved** to `/api/gadget/control` and `gadget-`.
+- §10 token refresh: add `POST /device_token/refresh` with `Bearer hatch_refresh:<raw>` and `{"device_id", "sdk_token"}` in the body.
+- §13: `snow` should be the first choice for Noise, not a maybe.
+- §15 reading order uses the old phase numbers: old 0 → H2, 1 → H1, 2 → (not needed), 3 → P1 + M2, 4 → M2–M5, 5 → §6, 6 → M9, 7 → M7 + M8.
 
 ## References
 
-- This repo (fork): <https://github.com/dsenginr/echo-assistant> — `README.md`, `config.example.toml`, `src/backends/mod.rs`, `src/backends/modular.rs`, `src/bridge/server.rs`, `src/satellite/daemon.rs`, `src/satellite/hardware.rs`, `docs/SECURITY.md`, `docs/WAKEWORD.md`, `CONTRIBUTING.md`
-- Upstream: <https://github.com/buddyh/dotdot>
-- Nura / postmarketOS for biscuit: <https://github.com/liamtw22/pmaports-biscuit> — `installer/INSTALL.md`
-- Muse Gadget SDK (official): <https://github.com/facebookincubator/muse-gadget-sdk> — `linux/README.md` (Linux Device SDK, pairing, `voice-call`, wake word, `send-user-msg`), `esp32/components/muse/muse_chat_session.cpp` (voice-note + dictation flows)
-- Protocol spec extracted from the Python SDK: <https://github.com/arvindavidson/lux-watch/blob/main/docs/PROTOCOL.md> — Noise XX, framing, `fetch_vms`, `/link-control`, `/chat/stream`, `/chat/subscribe`, BLE pairing v5
-- hey-muse (Go Muse client + TECHO5, the working reference): <https://github.com/wobsoriano/hey-muse> — `docs/muse.md` (how it works, `muse.json`, limits), `docs/getting-started.md` (unlock/flash), `echod/internal/lib/muse/`
-- Muse Gadget SDK tokens: <https://gadgets.muse.ai> (Account → SDK tokens)
-- Step-by-step Linux SDK guide: <https://lleg.dev/guides/muse-gadget-raspberry-pi-setup/>
-- ESP32 gadget walkthrough (pairing, TTS, Noise data path): <https://wiki.seeedstudio.com/respeaker_xvf3800_muse_gadget/>
-
-*Versions / dates in this plan are as observed 2026-12-10–11. Upstream `dotdot`, the Muse Gadget SDK, and hey-muse are all under active development — re-check the linked pages before starting each phase, and note the commit you actually built against.*
+- This repo: `src/backends/mod.rs`, `src/backends/modular.rs`, `src/bridge/server.rs`, `src/bridge/deploy.rs`, `src/protocol.rs`, `src/satellite/daemon.rs`, `src/satellite/hardware.rs`, `src/satellite/wakeword.rs`, `docs/SECURITY.md`, `docs/WAKEWORD.md`, `CONTRIBUTING.md`
+- Muse Gadget SDK: <https://github.com/facebookincubator/muse-gadget-sdk> — `linux/AGENTS.md`, `linux/README.md`, `linux/src/musegadget/`, `linux/tests/`, `linux/wakeword/README.md`, `protocols/README.md`, `protocols/DEVICE.md`, `esp32/components/muse/muse_chat_session.cpp`
+- Nura: <https://github.com/liamtw22/pmaports-biscuit> — `README.md`, `installer/INSTALL.md`, `device/testing/linux-amazon-biscuit/0089-mt8163-hci-le-event-mask.patch`, `device/testing/device-amazon-biscuit/biscuit-audio.py`
+- amonet-biscuit v2 (XDA): "[UNLOCK][ROOT][TWRP][UNBRICK] Amazon Echo Dot 2nd Gen / 2016 (biscuit)"
+- Independent cross-checks, not authorities: lux-watch `docs/PROTOCOL.md` (October snapshot), hey-muse `docs/muse.md` (Go port, Show 5 only)
+- SDK tokens: <https://gadgets.muse.ai>
+- Companion source list: `Muse_reference.md` (see Appendix D)
