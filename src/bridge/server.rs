@@ -143,14 +143,14 @@ impl SharedState {
                     tracking.call_started_at = None;
                     tracking.session_state = SessionState::Idle;
                 }
-                self.send_control_to_active(ControlMessage::Error {
-                    code: code.to_string(),
-                    message: err.to_string(),
-                })
-                .await;
                 self.send_control_to_active(ControlMessage::State {
                     state: SessionState::Idle,
                     reason: Some("start_failed".to_string()),
+                })
+                .await;
+                self.send_control_to_active(ControlMessage::Error {
+                    code: code.to_string(),
+                    message: err.to_string(),
                 })
                 .await;
             }
@@ -302,7 +302,7 @@ impl BridgeServer {
                         {
                             let mut tracking = event_shared.tracking.lock().await;
                             tracking.session_state = state;
-                            if state == SessionState::Idle {
+                            if !state.is_active() {
                                 tracking.call_active = false;
                                 tracking.call_started_at = None;
                             } else if matches!(

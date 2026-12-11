@@ -235,15 +235,16 @@ pub fn run_init(config_path: &Path, dotenv_path: &Path, non_interactive: bool) -
 
         let backend_default = cfg.bridge.backend.as_str();
         let backend_raw = prompt_line(
-            "Voice backend (chatgpt-dot-call | modular-pipeline | loopback)",
+            "Voice backend (muse | chatgpt-dot-call | modular-pipeline | loopback)",
             backend_default,
         )?;
         let backend = match backend_raw.trim() {
+            "muse" => BackendKind::Muse,
             "chatgpt-dot-call" => BackendKind::ChatgptDotCall,
             "modular-pipeline" => BackendKind::ModularPipeline,
             "loopback" => BackendKind::Loopback,
             other => anyhow::bail!(
-                "unsupported backend `{other}`; expected `chatgpt-dot-call`, `modular-pipeline` or `loopback`"
+                "unsupported backend `{other}`; expected `muse`, `chatgpt-dot-call`, `modular-pipeline` or `loopback`"
             ),
         };
 

@@ -205,9 +205,39 @@ Errors name what to check: bluetoothd not running, adapter powered off, no LE ad
 
 Tests run a fake BlueZ on a private `dbus-daemon`; they are skipped when `dbus-daemon` is not installed. Real radio behaviour (a phone connecting, the negotiated MTU, notifications reaching the app) can only be checked on the Dot.
 
+## Voice backend (`src/backends/muse.rs`)
+
+Setting `backend = "muse"` under `[bridge]` runs `MuseBackend` (`VoiceBackend`), which keeps a persistent `MuseService` link alive in the background and reuses the registered `LinkSession` across voice turns (no Noise handshake per question).
+
+### Q&A turn flow (`mode = "turns"`)
+
+1. **Trigger (Action button or wake word):** fails visibly with an error earcon if Muse is not currently registered; otherwise plays the wake earcon, enters `Listening`, and arms the `no_speech_timeout_sec` (default 6 s) false-wake timer.
+2. **Utterance capture:** `UtteranceVad` (RMS 450, 900 ms trailing silence, 30 s cap) frames the utterance and encodes a 16 kHz mono WAV voice note (<= 2 MiB).
+3. **Thinking & per-message TTS:** enters `Thinking`, opens `/chat/subscribe` (handling `404` for a brand-new dedicated chat by subscribing right after the message creates it), posts `/chat/stream` with `output_modality: "voice"` and optional `device: spoken_hint` (`"mcu-wearable"` by default), and tracks events with `MuseTurn` (`owns_chat = true` for `chat = "dedicated"`) + `ReplayScope` + `ReplyReader`.
+   - As soon as each reply message completes with non-empty text, its `message_id` is enqueued to a concurrent TTS worker that fetches MP3 from `/api/voice/tts-stream` (falling back to `/voice/tts-stream` on 404), decodes it with pure-Rust `symphonia`, resamples to 16 kHz mono via a Blackman-windowed sinc low-pass filter, switches to `Speaking` on the first audio frame, and paces 20 ms downlink frames through `PacedDownlink`.
+   - If still `Thinking` past `still_working_after_sec` (default 20 s), emits the soft `"thinking"` earcon.
+   - If `max_turn_sec` (default 90 s) elapses with no answer, emits the `"timeout"` earcon and returns to `Idle`.
+4. **Follow-up window:** after all queued replies finish playing, returns to `Listening` for `follow_up_sec` (default 5 s). Speaking again starts another turn in the same chat; silence ends the session (`Idle`).
+5. **Cancel & errors:** pressing the button during `Thinking` or `Speaking` (`stop_call`) aborts the turn and TTS tasks (dropping the `TtsStream` resets the HTTP-over-Noise stream), retires observed IDs into `ReplayScope` so late events are dropped, and returns to `Idle`. Errors emit `BackendEvent::Error`, the `"error"` earcon, and `SessionState::Error`, and log the failing step without logging tokens, audio, transcripts, or reply text.
+
 ## Setup
 
-TODO
+1. Pair the Dot (see **Pairing** below) and verify with `dotdot muse status --live`.
+2. In `config.local.toml`, set:
+   ```toml
+   [bridge]
+   backend = "muse"
+   host = "127.0.0.1"
+
+   [backends.muse]
+   mode = "turns"
+   chat = "dedicated"
+   spoken_hint = "mcu-wearable"
+
+   [deploy]
+   mode = "standalone"
+   ```
+3. Deploy and start `dotdot run` (OpenRC service `dotdot`). Press the Action button (or say your wake word) to ask Muse a question.
 
 ## Pairing
 
