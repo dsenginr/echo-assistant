@@ -1512,8 +1512,10 @@ mod tests {
         let input: Vec<i16> = vec![1234, -5678, 9000, 0, -32000, 32000];
         let same = resample_sinc_i16(&input, 16_000, 16_000);
         let decoded: Vec<i16> = same
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect();
         assert_eq!(decoded, input);
 
@@ -1521,8 +1523,10 @@ mod tests {
         let dc = vec![10_000i16; 4_410];
         let out = resample_sinc_i16(&dc, 44_100, 16_000);
         let samples: Vec<i16> = out
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect();
         assert_eq!(samples.len(), 1_600);
         for s in &samples {
@@ -1547,8 +1551,10 @@ mod tests {
 
         let rms = |bytes: &[u8]| -> f64 {
             let s: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
                 .collect();
             // Trim edge transients.
             let inner = &s[32..s.len() - 32];
