@@ -219,6 +219,82 @@ pub fn resolve_sherpa_lib_path(config: &AppConfig) -> Option<PathBuf> {
 /// `env_payload` is the full `.env` content to stream to the Dot (or `None` to skip it).
 /// Secrets are placed exclusively in `redacted_stdin` and never embedded in shell arguments.
 pub fn build_deploy_plan(config: &AppConfig, env_payload: Option<&str>) -> Result<Vec<DeployStep>> {
+    build_deploy_plan_with_muse(config, env_payload, None)
+}
+
+/// The Muse pairing made on another machine (`dotdot muse pair --state-dir D`),
+/// to install on the Dot. Holds file contents: never print it.
+#[derive(Clone)]
+pub struct MuseStateFiles {
+    pub identity: String,
+    pub pairing: String,
+}
+
+impl std::fmt::Debug for MuseStateFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MuseStateFiles(<redacted>)")
+    }
+}
+
+/// Read and check `identity.json` and `pairing.json` from a local Muse state
+/// directory. `dot.json` is never read: it belongs to the machine that made it.
+/// Errors name files and problems, never contents.
+pub fn load_muse_state_files(dir: &Path) -> Result<MuseStateFiles> {
+    use crate::muse::state::{IDENTITY_FILE, Identity, PAIRING_FILE, StateStore};
+
+    let store = StateStore::new(dir);
+    let read = |name: &str| -> Result<String> {
+        std::fs::read_to_string(dir.join(name)).with_context(|| {
+            format!(
+                "cannot read {} (run `dotdot muse pair --state-dir {}` first)",
+                dir.join(name).display(),
+                dir.display()
+            )
+        })
+    };
+    let mac = store
+        .load_json(IDENTITY_FILE)?
+        .and_then(|m| m.get("mac").and_then(|v| v.as_str().map(str::to_string)))
+        .filter(|mac| crate::muse::state::mac_valid(mac))
+        .with_context(|| {
+            format!(
+                "{IDENTITY_FILE} in {} holds no valid device identity",
+                dir.display()
+            )
+        })?;
+    let pairing = store.load_pairing()?.with_context(|| {
+        format!(
+            "{PAIRING_FILE} in {} is missing or not a pairing",
+            dir.display()
+        )
+    })?;
+    if let Some(problem) = pairing.problem() {
+        bail!("{PAIRING_FILE} in {} is unusable: {problem}", dir.display());
+    }
+    // The node id (and BLE name) come from identity.json: the pairing's tokens
+    // are for the id it names, so both files must come from the same pairing.
+    let expected = Identity::new(mac).setup_node_id();
+    if Identity::paired_node_id(&pairing).is_some_and(|id| id != expected) {
+        bail!(
+            "{PAIRING_FILE} was made for a different device identity than {IDENTITY_FILE} in {}; copy the two files together from one `dotdot muse pair` run",
+            dir.display()
+        );
+    }
+    Ok(MuseStateFiles {
+        identity: read(IDENTITY_FILE)?,
+        pairing: read(PAIRING_FILE)?,
+    })
+}
+
+/// [`build_deploy_plan`], also installing a Muse pairing made elsewhere:
+/// `identity.json` and `pairing.json` go to `[backends.muse] state_dir` on the
+/// Dot (directory `0700`, files `0600`, root-owned), streamed on stdin and
+/// never shown. `dot.json` is not copied.
+pub fn build_deploy_plan_with_muse(
+    config: &AppConfig,
+    env_payload: Option<&str>,
+    muse_state: Option<&MuseStateFiles>,
+) -> Result<Vec<DeployStep>> {
     let mode = config.deploy.mode;
     let svc = service_name(mode);
     let standalone = mode == DeployMode::Standalone;
@@ -338,6 +414,46 @@ pub fn build_deploy_plan(config: &AppConfig, env_payload: Option<&str>) -> Resul
                 redacted_stdin: Some(payload.to_string()),
             },
         });
+    }
+
+    // 5b. Muse pairing made on another machine.
+    if let Some(files) = muse_state {
+        let dir = config.backends.muse.state_dir.trim().trim_end_matches('/');
+        if dir.is_empty() || !dir.starts_with('/') {
+            bail!(
+                "backends.muse.state_dir must be an absolute path to deploy a Muse pairing, got `{dir}`"
+            );
+        }
+        let dir_q = shell_quote(dir);
+        steps.push(DeployStep {
+            name: "prepare-muse-state".to_string(),
+            summary: format!("Ensure {dir} exists (mode 0700, root)"),
+            action: StepAction::RemoteShell {
+                script: format!(
+                    "umask 077 && mkdir -p {dir_q} && chmod 700 {dir_q} && chown root:root {dir_q}"
+                ),
+                plain_stdin: None,
+                redacted_stdin: None,
+            },
+        });
+        for (name, content) in [
+            ("identity.json", &files.identity),
+            ("pairing.json", &files.pairing),
+        ] {
+            let file_q = shell_quote(&format!("{dir}/{name}"));
+            let tmp_q = shell_quote(&format!("{dir}/{name}.tmp"));
+            steps.push(DeployStep {
+                name: format!("write-muse-{}", name.trim_end_matches(".json")),
+                summary: format!("Install {dir}/{name} (mode 0600, root; contents hidden)"),
+                action: StepAction::RemoteShell {
+                    script: format!(
+                        "umask 077 && cat > {tmp_q} && chmod 600 {tmp_q} && chown root:root {tmp_q} && mv -f {tmp_q} {file_q}"
+                    ),
+                    plain_stdin: None,
+                    redacted_stdin: Some(content.clone()),
+                },
+            });
+        }
     }
 
     // 6. Install OpenRC init script.
@@ -636,9 +752,11 @@ pub async fn run_deploy(
     config: &AppConfig,
     dotenv_path: Option<&Path>,
     dry_run: bool,
+    muse_state: Option<&Path>,
 ) -> Result<()> {
     let env_payload = resolve_env_payload(config, dotenv_path, dry_run)?;
-    let steps = build_deploy_plan(config, env_payload.as_deref())?;
+    let muse_files = muse_state.map(load_muse_state_files).transpose()?;
+    let steps = build_deploy_plan_with_muse(config, env_payload.as_deref(), muse_files.as_ref())?;
     if dry_run {
         print!("{}", format_dry_run_plan(&steps, &config.deploy.ssh_host));
         return Ok(());
@@ -878,6 +996,113 @@ mod tests {
         }
         assert!(GITHUB_RELEASE_ARCHIVE_URL.ends_with("/dotdot-linux-aarch64-musl.tar.gz"));
         assert!(GITHUB_RELEASE_CHECKSUMS_URL.ends_with("/SHA256SUMS.txt"));
+    }
+
+    fn muse_state_dir(mac: &str, node_id: &str) -> tempfile::TempDir {
+        use crate::muse::state::{Pairing, StateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        store.identity_with(|| mac.to_string()).unwrap();
+        store
+            .save_pairing(&Pairing::new(
+                "access-secret-1",
+                "refresh-secret-1",
+                node_id,
+            ))
+            .unwrap();
+        // dot.json belongs to the machine that made it.
+        std::fs::write(dir.path().join("dot.json"), "{\"chat\":\"dot-secret\"}").unwrap();
+        dir
+    }
+
+    #[test]
+    fn muse_state_is_installed_with_tight_modes_and_hidden() {
+        let dir = muse_state_dir("02:11:22:33:44:55", "gadget-334455");
+        let files = load_muse_state_files(dir.path()).unwrap();
+        assert!(files.pairing.contains("access-secret-1"));
+        assert!(!files.identity.contains("dot-secret") && !files.pairing.contains("dot-secret"));
+
+        let mut cfg = AppConfig::default();
+        cfg.backends.muse.state_dir = "/var/lib/dotdot/muse".into();
+        let steps = build_deploy_plan_with_muse(&cfg, None, Some(&files)).unwrap();
+        let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+        let prep = names
+            .iter()
+            .position(|n| *n == "prepare-muse-state")
+            .unwrap();
+        assert_eq!(names[prep + 1], "write-muse-identity");
+        assert_eq!(names[prep + 2], "write-muse-pairing");
+        assert!(prep < names.iter().position(|n| *n == "restart-service").unwrap());
+
+        let script = |name: &str| match &steps.iter().find(|s| s.name == name).unwrap().action {
+            StepAction::RemoteShell {
+                script,
+                plain_stdin,
+                redacted_stdin,
+            } => {
+                assert!(plain_stdin.is_none());
+                (script.clone(), redacted_stdin.clone())
+            }
+            _ => panic!("not a shell step"),
+        };
+        let (dirs, none) = script("prepare-muse-state");
+        assert!(none.is_none());
+        assert!(dirs.contains("mkdir -p '/var/lib/dotdot/muse'"));
+        assert!(dirs.contains("chmod 700 '/var/lib/dotdot/muse'"));
+        assert!(dirs.contains("chown root:root"));
+        for (name, file, body) in [
+            ("write-muse-identity", "identity.json", &files.identity),
+            ("write-muse-pairing", "pairing.json", &files.pairing),
+        ] {
+            let (cmd, stdin) = script(name);
+            assert!(cmd.contains("umask 077"));
+            assert!(cmd.contains("chmod 600"));
+            assert!(cmd.contains("chown root:root"));
+            assert!(cmd.contains(&format!("'/var/lib/dotdot/muse/{file}'")));
+            assert_eq!(stdin.as_ref(), Some(body));
+            assert!(!cmd.contains("secret"));
+        }
+        assert!(!steps.iter().any(|s| s.describe().contains("dot.json")));
+
+        // Nothing sensitive in the dry-run plan or the Debug output.
+        let plan = format_dry_run_plan(&steps, "dot");
+        assert!(!plan.contains("access-secret-1") && !plan.contains("refresh-secret-1"));
+        assert!(plan.contains("[stdin: <REDACTED>]"));
+        assert!(!format!("{files:?}").contains("secret"));
+        assert!(!names.contains(&"write-muse-dot"));
+    }
+
+    #[test]
+    fn plans_without_a_muse_pairing_are_unchanged() {
+        let cfg = AppConfig::default();
+        let a = build_deploy_plan(&cfg, None).unwrap();
+        assert!(!a.iter().any(|s| s.name.contains("muse")));
+    }
+
+    #[test]
+    fn muse_state_needs_both_files_from_one_pairing() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(load_muse_state_files(empty.path()).is_err());
+
+        // A pairing made for another identity is refused, without its tokens in the error.
+        let dir = muse_state_dir("02:11:22:33:44:55", "gadget-aabbcc");
+        let err = format!("{:#}", load_muse_state_files(dir.path()).unwrap_err());
+        assert!(err.contains("different device identity"));
+        assert!(!err.contains("secret"));
+
+        // No pairing.json.
+        let dir = muse_state_dir("02:11:22:33:44:55", "gadget-334455");
+        std::fs::remove_file(dir.path().join("pairing.json")).unwrap();
+        assert!(load_muse_state_files(dir.path()).is_err());
+    }
+
+    #[test]
+    fn muse_state_dir_must_be_absolute_on_the_dot() {
+        let dir = muse_state_dir("02:11:22:33:44:55", "gadget-334455");
+        let files = load_muse_state_files(dir.path()).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.backends.muse.state_dir = "~/muse".into();
+        assert!(build_deploy_plan_with_muse(&cfg, None, Some(&files)).is_err());
     }
 
     #[test]

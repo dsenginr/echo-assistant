@@ -98,7 +98,7 @@ pub fn node_id_valid(id: &str) -> bool {
 }
 
 /// `[0-9a-f]{2}(:[0-9a-f]{2}){5}`, whole string.
-fn mac_valid(mac: &str) -> bool {
+pub fn mac_valid(mac: &str) -> bool {
     let b = mac.as_bytes();
     b.len() == 17
         && b.iter().enumerate().all(|(i, c)| {
