@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
-/// Default prefill depth before playback starts (3 frames = 60 ms at 20 ms/frame).
-pub const DEFAULT_PREFILL_FRAMES: usize = 3;
+/// Default prefill depth before playback starts (5 frames = 100 ms at 20 ms/frame).
+pub const DEFAULT_PREFILL_FRAMES: usize = 5;
 
-/// Default maximum buffered frames before dropping oldest (15 frames = 300 ms at 20 ms/frame).
-pub const DEFAULT_MAX_FRAMES: usize = 15;
+/// Default maximum buffered frames before dropping oldest (25 frames = 500 ms at 20 ms/frame).
+pub const DEFAULT_MAX_FRAMES: usize = 25;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JitterStats {
@@ -114,26 +114,24 @@ mod tests {
     #[test]
     fn waits_for_prefill_before_releasing_frames() {
         let mut jb = AudioJitterBuffer::default();
-        assert_eq!(jb.prefill_frames(), 3);
-        assert_eq!(jb.max_frames(), 15);
+        assert_eq!(jb.prefill_frames(), 5);
+        assert_eq!(jb.max_frames(), 25);
         assert!(!jb.is_primed());
 
-        jb.push(vec![1]);
-        assert!(!jb.is_primed());
-        assert_eq!(jb.pop(), None);
+        for i in 1u8..=4 {
+            jb.push(vec![i]);
+            assert!(!jb.is_primed());
+            assert_eq!(jb.pop(), None);
+        }
         assert_eq!(jb.stats().underruns, 0);
 
-        jb.push(vec![2]);
-        assert!(!jb.is_primed());
-        assert_eq!(jb.pop(), None);
-
-        jb.push(vec![3]);
+        jb.push(vec![5]);
         assert!(jb.is_primed());
-        assert_eq!(jb.pop(), Some(vec![1]));
-        assert_eq!(jb.pop(), Some(vec![2]));
-        assert_eq!(jb.pop(), Some(vec![3]));
-        assert_eq!(jb.stats().pushed, 3);
-        assert_eq!(jb.stats().popped, 3);
+        for i in 1u8..=5 {
+            assert_eq!(jb.pop(), Some(vec![i]));
+        }
+        assert_eq!(jb.stats().pushed, 5);
+        assert_eq!(jb.stats().popped, 5);
     }
 
     #[test]

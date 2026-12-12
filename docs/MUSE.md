@@ -236,8 +236,8 @@ Muse's reach on the Dot is restricted to an explicit allowlist (`[backends.muse]
 | Command | Parameters | Behaviour |
 |---|---|---|
 | `dot.stop` | none | Stops active speaking/thinking turn and silences any ringing timer or alarm |
-| `dot.get_volume` | none | Reads current speaker volume (`0..100`) from `/run/biscuit-audio/volume` |
-| `dot.set_volume` | `volume` (`0..100`) | Writes `volume N` to `/run/biscuit-audio/control` |
+| `dot.get_volume` | none | Reads current speaker volume (`0..10`, mapped from `/run/biscuit-audio/volume` `0..100`) |
+| `dot.set_volume` | `volume` (`0..10`) | Scales `volume * 10` (`0..100`) and writes `volume N` to `/run/biscuit-audio/control` |
 | `dot.timer_start` | `duration_sec` (`1..86400`), optional `label` | Persists a countdown timer in `schedules.json` (survives reboots); rings with the `"alarm"` earcon and ring animation (respecting mute LED) until silenced by the Action button or `dot.stop` |
 | `dot.timer_list` | none | Lists active and ringing timers |
 | `dot.timer_cancel` | `id`, `label`, or `all: true` | Cancels matching timers and clears ringing if none remain |

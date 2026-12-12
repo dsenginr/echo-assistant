@@ -104,14 +104,14 @@ fn command_spec(name: &str) -> Value {
             "optional": {},
         }),
         CMD_GET_VOLUME => json!({
-            "description": "Read the Dot's current speaker volume (0 to 100).",
+            "description": "Read the Dot's current speaker volume on a 0 to 10 scale.",
             "required": {},
             "optional": {},
         }),
         CMD_SET_VOLUME => json!({
-            "description": "Set the Dot's speaker volume to an integer from 0 to 100.",
+            "description": "Set the Dot's speaker volume to an integer from 0 (muted/silent) to 10 (max).",
             "required": {
-                "volume": "integer 0..100",
+                "volume": "integer 0..10",
             },
             "optional": {},
         }),
@@ -190,8 +190,8 @@ pub fn build_device_guide(allowlist: &[String]) -> String {
     let mut any = false;
     for &(cmd, summary) in &[
         (CMD_STOP, "Stop speaking or silence a ringing timer/alarm."),
-        (CMD_GET_VOLUME, "Read current speaker volume (0-100)."),
-        (CMD_SET_VOLUME, "Set speaker volume (integer 0-100)."),
+        (CMD_GET_VOLUME, "Read current speaker volume (0-10 scale)."),
+        (CMD_SET_VOLUME, "Set speaker volume (integer 0-10)."),
         (
             CMD_TIMER_START,
             "Start a persistent countdown timer (duration_sec, optional label).",
@@ -896,7 +896,10 @@ impl DotCommandHandler {
         let volume = Arc::clone(&self.volume);
         let res = tokio::task::spawn_blocking(move || volume.get_volume()).await;
         match res {
-            Ok(Ok(level)) => ok_json(json!({ "volume": level })),
+            Ok(Ok(pct)) => {
+                let level = (pct.min(100) + 5) / 10;
+                ok_json(json!({ "volume": level }))
+            }
             Ok(Err(msg)) => err_json(&msg),
             Err(err) => err_json(&format!("volume task failed: {err}")),
         }
@@ -912,31 +915,28 @@ impl DotCommandHandler {
                 keys = ?params.keys().collect::<Vec<_>>(),
                 "dot.set_volume rejected: missing volume parameter"
             );
-            return err_json("missing required parameter `volume` (integer 0..100)");
+            return err_json("missing required parameter `volume` (integer 0..10)");
         };
         let parsed = if let Some(v) = raw.as_u64() {
             u8::try_from(v).ok()
         } else if let Some(f) = raw.as_f64() {
-            if f.is_finite() && f.fract() == 0.0 && (0.0..=100.0).contains(&f) {
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=10.0).contains(&f) {
                 Some(f as u8)
             } else {
                 None
             }
         } else if let Some(s) = raw.as_str() {
-            s.trim()
-                .trim_end_matches('%')
-                .parse::<u8>()
-                .ok()
-                .filter(|&v| v <= 100)
+            s.trim().parse::<u8>().ok().filter(|&v| v <= 10)
         } else {
             None
         };
-        let Some(level) = parsed.filter(|&v| v <= 100) else {
-            warn!("dot.set_volume rejected: invalid volume value");
-            return err_json("`volume` must be between 0 and 100");
+        let Some(level) = parsed.filter(|&v| v <= 10) else {
+            warn!("dot.set_volume rejected: invalid volume value (expected 0..10)");
+            return err_json("`volume` must be an integer from 0 to 10");
         };
+        let pct = level * 10;
         let volume = Arc::clone(&self.volume);
-        let res = tokio::task::spawn_blocking(move || volume.set_volume(level)).await;
+        let res = tokio::task::spawn_blocking(move || volume.set_volume(pct)).await;
         match res {
             Ok(Ok(())) => ok_json(json!({ "volume": level })),
             Ok(Err(msg)) => {
@@ -1288,7 +1288,7 @@ mod tests {
             .run_command(CMD_GET_VOLUME.into(), json!({}), None)
             .await;
         assert_eq!(ok["ok"], json!(true));
-        assert_eq!(ok["payload"]["volume"], json!(45));
+        assert_eq!(ok["payload"]["volume"], json!(5));
 
         // Disabled built-in command and arbitrary commands are refused.
         for blocked in [
@@ -1314,17 +1314,24 @@ mod tests {
 
         let r = h
             .handler
-            .run_command(CMD_SET_VOLUME.into(), json!({"volume": 72}), None)
+            .run_command(CMD_SET_VOLUME.into(), json!({"volume": 7}), None)
             .await;
-        assert_eq!(r, json!({"ok": true, "payload": {"volume": 72}}));
-        assert_eq!(*h.volume.0.lock().unwrap(), 72);
+        assert_eq!(r, json!({"ok": true, "payload": {"volume": 7}}));
+        assert_eq!(*h.volume.0.lock().unwrap(), 70);
+
+        let g = h
+            .handler
+            .run_command(CMD_GET_VOLUME.into(), json!({}), None)
+            .await;
+        assert_eq!(g, json!({"ok": true, "payload": {"volume": 7}}));
 
         for bad in [
             json!({}),
-            json!({"volume": -5}),
-            json!({"volume": 101}),
+            json!({"volume": -1}),
+            json!({"volume": 11}),
+            json!({"volume": 50}),
             json!({"volume": "loud"}),
-            json!({"volume": 50.5}),
+            json!({"volume": 5.5}),
         ] {
             let err = h
                 .handler

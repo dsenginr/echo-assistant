@@ -1,0 +1,48 @@
+name: Build Muse Wake Word (aarch64-musl)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-aarch64-musl:
+    name: Build libmuse_wakeword.so (aarch64 musl / Alpine 3.21)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout Muse Gadget SDK at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: facebookincubator/muse-gadget-sdk
+          ref: 32258a9ad96e25523be1d6b36817df13ce5606a6
+          path: muse-gadget-sdk
+
+      - name: Build libmuse_wakeword.so inside Alpine 3.21
+        run: |
+          mkdir -p out
+          docker run --rm \
+            -v "${PWD}/muse-gadget-sdk:/sdk:ro" \
+            -v "${PWD}/out:/out" \
+            alpine:3.21 \
+            sh -eu -c '
+              apk add --no-cache bash build-base curl unzip file coreutils
+              cp -a /sdk /tmp/sdk
+              bash /tmp/sdk/linux/wakeword/build.sh --out /tmp/ww-build
+              cp /tmp/ww-build/libmuse_wakeword.so /out/libmuse_wakeword.so
+              cp /tmp/sdk/esp32/components/muse_wakeword/models/ATTRIBUTION.md /out/ATTRIBUTION.md
+              file /out/libmuse_wakeword.so
+              ls -lh /out/libmuse_wakeword.so
+              sha256sum /out/libmuse_wakeword.so > /out/SHA256SUMS.txt
+              cat /out/SHA256SUMS.txt
+            '
+
+      - name: Upload libmuse_wakeword.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-wakeword-aarch64-musl
+          path: |
+            out/libmuse_wakeword.so
+            out/ATTRIBUTION.md
+            out/SHA256SUMS.txt
+          retention-days: 14

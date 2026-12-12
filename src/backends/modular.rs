@@ -193,8 +193,29 @@ impl PacedDownlink {
     /// Append PCM (already at the output rate) and send every complete frame.
     /// Returns `false` if the events receiver is gone.
     pub async fn push(&mut self, events: Option<&mpsc::Sender<BackendEvent>>, pcm: &[u8]) -> bool {
+        self.push_synced(events, pcm, |_| {}, || false).await
+    }
+
+    /// Like [`Self::push`], invoking `on_frame` whenever a frame is sent and
+    /// immediately aborting/clearing queued bytes if `should_abort` becomes true
+    /// (for out-of-band barge-in flushes and playback-anchored half-duplex gating).
+    pub async fn push_synced<F, C>(
+        &mut self,
+        events: Option<&mpsc::Sender<BackendEvent>>,
+        pcm: &[u8],
+        mut on_frame: F,
+        mut should_abort: C,
+    ) -> bool
+    where
+        F: FnMut(&[u8]),
+        C: FnMut() -> bool,
+    {
         self.pending.extend_from_slice(pcm);
         while self.pending.len() >= self.frame_bytes {
+            if should_abort() {
+                self.pending.clear();
+                return true;
+            }
             let frame: Vec<u8> = self.pending.drain(..self.frame_bytes).collect();
             if self.sent_frames >= self.prebuffer_frames {
                 let now = tokio::time::Instant::now();
@@ -205,8 +226,13 @@ impl PacedDownlink {
                 if deadline > now {
                     tokio::time::sleep_until(deadline).await;
                 }
+                if should_abort() {
+                    self.pending.clear();
+                    return true;
+                }
                 self.next_deadline = Some(deadline + self.frame_interval);
             }
+            on_frame(&frame);
             if let Some(tx) = events
                 && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
             {
