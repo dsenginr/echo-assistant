@@ -274,6 +274,7 @@ enum Dial {
 pub struct LinkServe<H: CommandHandler> {
     handler: Arc<H>,
     dial: Dial,
+    app_id: Option<String>,
     options: ConnectOptions,
     active: watch::Sender<Option<LinkSession>>,
 }
@@ -286,9 +287,17 @@ impl<H: CommandHandler> LinkServe<H> {
             dial: Dial::Production {
                 custom_server_hosts: server_hosts::custom_server_hosts(),
             },
+            app_id: None,
             options: ConnectOptions::default(),
             active,
         }
+    }
+
+    /// Set the voice `app_id` query parameter on the Noise WebSocket upgrade
+    /// (e.g. `"hatch-web"` for `/voice/realtime`, matching Meta's SDK CLI).
+    pub fn with_app_id(mut self, app_id: impl Into<String>) -> Self {
+        self.app_id = Some(app_id.into());
+        self
     }
 
     /// Watch the currently registered [`LinkSession`] (`None` while connecting
@@ -312,9 +321,11 @@ impl<H: CommandHandler> LinkServe<H> {
             } => {
                 let host =
                     server_hosts::noise_host(input.pairing.noise_host(), *custom_server_hosts);
-                Endpoint::new(&host, id, None)
+                Endpoint::new(&host, id, self.app_id.as_deref())
             }
-            Dial::InsecureWs(host_port) => Endpoint::insecure_ws(host_port, id, None),
+            Dial::InsecureWs(host_port) => {
+                Endpoint::insecure_ws(host_port, id, self.app_id.as_deref())
+            }
         };
         Ok(endpoint?)
     }

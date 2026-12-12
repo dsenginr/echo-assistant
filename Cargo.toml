@@ -1,6 +1,6 @@
 [package]
 name = "dotdot-bridge"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a standalone Muse gadget or Wi-Fi voice satellite for open voice AI stacks"
