@@ -16,7 +16,10 @@ use crate::protocol::{SessionState, compute_pcm16_rms};
 const MAX_HISTORY_MESSAGES: usize = 20;
 const PREROLL_MS: usize = 200;
 const DEFAULT_OPENAI_TTS_PCM_RATE: u32 = 24_000;
-const TTS_PREBUFFER_FRAMES: usize = 3;
+/// Prebuffer depth sent ahead of real-time pacing (12 frames = 240 ms) so the
+/// satellite's 100 ms jitter prefill starts with a healthy ~140 ms cushion
+/// against cloud bursts and clock beat jitter.
+const TTS_PREBUFFER_FRAMES: usize = 12;
 
 /// Wrap raw 16-bit signed little-endian PCM in a standard 44-byte RIFF/WAVE header.
 pub fn wrap_pcm_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {

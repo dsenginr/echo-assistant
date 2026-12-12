@@ -82,11 +82,13 @@ impl SatelliteDaemon {
         };
 
         // Dedicated non-blocking speaker playback task with real 20 ms jitter-buffer pacing.
-        let (playback_tx, playback_rx) = mpsc::channel::<PlaybackCommand>(32);
+        let (playback_tx, playback_rx) = mpsc::channel::<PlaybackCommand>(128);
+        let playback_frame_bytes = self.config.pipewire.frame_bytes().max(DEFAULT_FRAME_BYTES);
         let playback_task = spawn_playback_task(
             sat.pipewire_runtime_dir.clone(),
             self.config.pipewire.sample_rate,
             self.config.pipewire.channels,
+            playback_frame_bytes,
             Duration::from_millis(self.config.pipewire.frame_ms as u64),
             playback_rx,
             shutdown.clone(),
@@ -482,6 +484,11 @@ fn update_session_state(
     }
 
     if active {
+        if next == SessionState::Listening && reason == Some("barge_in") {
+            // Immediately flush queued audio and stop pw-cat on barge-in so the
+            // user hears instant cut-off when interrupting the assistant.
+            let _ = playback_tx.try_send(PlaybackCommand::Stop);
+        }
         // Privacy invariant: only permit opening `call.sock` if a local Action button or
         // on-device wake word armed this call (or the call is already locally authorized).
         let locally_authorized = local_call_started_at.is_some()
@@ -533,6 +540,7 @@ fn spawn_playback_task(
     pipewire_runtime_dir: String,
     sample_rate: u32,
     channels: u16,
+    frame_bytes: usize,
     frame_interval: Duration,
     mut rx: mpsc::Receiver<PlaybackCommand>,
     mut shutdown: watch::Receiver<bool>,
@@ -542,6 +550,9 @@ fn spawn_playback_task(
         let mut jitter = AudioJitterBuffer::new(DEFAULT_PREFILL_FRAMES, DEFAULT_MAX_FRAMES);
         let mut pacer = tokio::time::interval(frame_interval);
         pacer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let silence_frame = vec![0u8; frame_bytes.max(DEFAULT_FRAME_BYTES)];
+        let max_silent_ticks: u32 = 75; // 1.5 s of silence before releasing pw-cat
+        let mut silent_ticks: u32 = 0;
 
         loop {
             tokio::select! {
@@ -557,13 +568,26 @@ fn spawn_playback_task(
                             jitter.push(pcm);
                         }
                         PlaybackCommand::Stop => {
+                            let stats = jitter.stats();
+                            if stats.pushed > 0 {
+                                info!(
+                                    pushed = stats.pushed,
+                                    popped = stats.popped,
+                                    underruns = stats.underruns,
+                                    overflows = stats.overflows,
+                                    "Playback stopped"
+                                );
+                            }
                             jitter.clear();
+                            jitter.reset_stats();
+                            silent_ticks = 0;
                             speaker.stop().await;
                         }
                     }
                 }
                 _ = pacer.tick() => {
                     if let Some(pcm) = jitter.pop() {
+                        silent_ticks = 0;
                         if !speaker.is_running()
                             && let Err(err) = speaker.start().await
                         {
@@ -573,6 +597,18 @@ fn spawn_playback_task(
                         }
                         if let Err(err) = speaker.write_pcm(&pcm).await {
                             warn!(%err, "Speaker write failed; restarting playback");
+                            speaker.stop().await;
+                        }
+                    } else if speaker.is_running() {
+                        // Feed clean silence instead of starving pw-cat so brief
+                        // network/turn gaps never trigger PipeWire buffer-repeat buzz.
+                        silent_ticks += 1;
+                        if silent_ticks >= max_silent_ticks {
+                            silent_ticks = 0;
+                            speaker.stop().await;
+                        } else if let Err(err) = speaker.write_pcm(&silence_frame).await {
+                            warn!(%err, "Speaker silence write failed; stopping playback");
+                            silent_ticks = 0;
                             speaker.stop().await;
                         }
                     }
