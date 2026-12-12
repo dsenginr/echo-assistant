@@ -1802,9 +1802,9 @@ mod tests {
         for _ in 0..250 {
             state.accept_audio(loud.clone(), now, &mut out);
         }
-        // 250 * 40 ms = 10.0 s of speech + 250 ms settle once = 10.25 s (NOT 72.5 s!).
-        assert!(state.is_gated(true, now + Duration::from_millis(10_200)));
-        assert!(!state.is_gated(true, now + Duration::from_millis(10_300)));
+        // 250 * 40 ms = 10.0 s of speech + 200 ms settle once = 10.2 s (NOT 60 s!).
+        assert!(state.is_gated(true, now + Duration::from_millis(10_150)));
+        assert!(!state.is_gated(true, now + Duration::from_millis(10_250)));
     }
 
     #[test]
