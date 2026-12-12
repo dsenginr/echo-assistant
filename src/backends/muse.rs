@@ -817,11 +817,12 @@ impl MuseBackend {
 
     pub(crate) fn with_runtime(config: AppConfig, runtime: Arc<dyn SessionRuntime>) -> Self {
         let m = &config.backends.muse;
+        let sample_rate = config.pipewire.sample_rate;
         let vad = UtteranceVad::new(
             m.vad_rms_threshold,
             m.vad_silence_ms,
             m.max_utterance_sec,
-            config.pipewire.sample_rate,
+            sample_rate,
             config.pipewire.channels,
         );
         Self {
@@ -843,10 +844,7 @@ impl MuseBackend {
                 listen_timer: None,
                 realtime_uplink: None,
                 realtime_stop: None,
-                uplink_resampler: StreamingSincResampler::new(
-                    config.pipewire.sample_rate,
-                    VOICE_SAMPLE_RATE,
-                ),
+                uplink_resampler: StreamingSincResampler::new(sample_rate, VOICE_SAMPLE_RATE),
             })),
             vad_blanking: Duration::ZERO,
             min_speech_frames: 0,
