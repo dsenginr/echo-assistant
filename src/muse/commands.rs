@@ -917,18 +917,17 @@ impl DotCommandHandler {
         let parsed = if let Some(v) = raw.as_u64() {
             u8::try_from(v).ok()
         } else if let Some(f) = raw.as_f64() {
-            if f.is_finite() && (0.0..=100.0).contains(&f) {
-                Some(f.round() as u8)
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=100.0).contains(&f) {
+                Some(f as u8)
             } else {
                 None
             }
         } else if let Some(s) = raw.as_str() {
             s.trim()
                 .trim_end_matches('%')
-                .parse::<f64>()
+                .parse::<u8>()
                 .ok()
-                .filter(|f| f.is_finite() && (0.0..=100.0).contains(f))
-                .map(|f| f.round() as u8)
+                .filter(|&v| v <= 100)
         } else {
             None
         };
