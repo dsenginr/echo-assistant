@@ -45,8 +45,8 @@ use crate::muse::service::{HttpAccount, LinkServe, MuseService, ServiceConfig, S
 use crate::muse::state::StateStore;
 use crate::muse::turn::{MuseTurn, ReplayScope, ReplyReader, TurnOptions};
 use crate::muse::voice_call::{
-    RealtimeEvent, StreamingSincResampler, VOICE_SAMPLE_RATE, VoiceCallConfig, VoiceCallPort,
-    run_realtime_call,
+    AUDIBLE_RMS_THRESHOLD, PlaybackSync, RealtimeEvent, StreamingSincResampler, VOICE_SAMPLE_RATE,
+    VoiceCallConfig, VoiceCallPort, run_realtime_call,
 };
 use crate::protocol::{SessionState, compute_pcm16_rms};
 use crate::satellite::hardware::{MuteWatcher, RingController};
@@ -77,6 +77,10 @@ const VAD_BLANKING_AFTER_LISTEN: Duration = Duration::from_millis(750);
 /// Minimum number of voiced (above-threshold) 20 ms frames required before a
 /// captured turns-mode utterance is uploaded to Muse (~240 ms of speech).
 const MIN_SPEECH_FRAMES: usize = 12;
+/// Downstream speaker playback tail guard (satellite jitter prefill 100 ms +
+/// PipeWire buffer margin + half-duplex settle 200 ms) so Muse's server VAD
+/// does not self-interrupt on its own audio tail.
+const REALTIME_PLAYBACK_TAIL_GUARD: Duration = Duration::from_millis(450);
 
 // ---------------------------------------------------------------------------
 // Audio decoding (symphonia MP3) and windowed-sinc resampling
@@ -1485,29 +1489,44 @@ impl MuseBackend {
             half_duplex = m.realtime_half_duplex,
             "Starting Muse realtime voice call"
         );
+        let playback_sync = Arc::new(PlaybackSync::new());
         let vc_cfg = VoiceCallConfig {
             thread_id,
             half_duplex: m.realtime_half_duplex,
             idle_timeout: Duration::from_secs_f64(m.realtime_idle_timeout_sec),
             overall_timeout: Duration::from_secs_f64(m.realtime_overall_timeout_sec),
+            playback_sync: Some(Arc::clone(&playback_sync)),
             ..VoiceCallConfig::default()
         };
 
-        let (rt_ev_tx, mut rt_ev_rx) = mpsc::channel::<RealtimeEvent>(512);
+        let (rt_ev_tx, mut rt_ev_rx) = mpsc::channel::<RealtimeEvent>(128);
         let frame_bytes = config.pipewire.frame_bytes();
         let frame_interval = Duration::from_millis(u64::from(config.pipewire.frame_ms));
         let dst_rate = config.pipewire.sample_rate;
         let ev_tx = events.clone();
+        let consumer_sync = Arc::clone(&playback_sync);
 
-        let consumer = tokio::spawn(async move {
+        let mut consumer = AbortOnDrop::new(tokio::spawn(async move {
             let mut paced = PacedDownlink::new(frame_bytes, frame_interval);
             let mut resampler = StreamingSincResampler::new(VOICE_SAMPLE_RATE, dst_rate);
             let mut speaking = false;
+            let mut seen_flush = consumer_sync.flush_gen();
             while let Some(ev) = rt_ev_rx.recv().await {
+                let current_flush = consumer_sync.flush_gen();
+                if current_flush != seen_flush && !matches!(ev, RealtimeEvent::PlaybackFlushed) {
+                    if matches!(ev, RealtimeEvent::Audio24k(_)) {
+                        // Drop stale audio queued before an out-of-band barge-in flush.
+                        continue;
+                    }
+                    seen_flush = current_flush;
+                    resampler.reset();
+                    paced = PacedDownlink::new(frame_bytes, frame_interval);
+                }
                 match ev {
                     RealtimeEvent::Ready { .. } => {
                         speaking = false;
                         resampler.reset();
+                        consumer_sync.clear_playback();
                         if let Some(tx) = &ev_tx {
                             let _ = tx
                                 .send(BackendEvent::State {
@@ -1531,7 +1550,20 @@ impl MuseBackend {
                         if speaking {
                             let tail = resampler.flush();
                             if !tail.is_empty() {
-                                let _ = paced.push(ev_tx.as_ref(), &tail).await;
+                                let sync_ref = &consumer_sync;
+                                let _ = paced
+                                    .push_synced(
+                                        ev_tx.as_ref(),
+                                        &tail,
+                                        |frame| {
+                                            if compute_pcm16_rms(frame) >= AUDIBLE_RMS_THRESHOLD {
+                                                sync_ref
+                                                    .note_paced_audible(REALTIME_PLAYBACK_TAIL_GUARD);
+                                            }
+                                        },
+                                        || sync_ref.flush_gen() != seen_flush,
+                                    )
+                                    .await;
                             }
                             paced.flush(ev_tx.as_ref()).await;
                             paced = PacedDownlink::new(frame_bytes, frame_interval);
@@ -1562,11 +1594,25 @@ impl MuseBackend {
                                     .await;
                             }
                         }
-                        if !paced.push(ev_tx.as_ref(), &pcm_16k).await {
+                        let sync_ref = &consumer_sync;
+                        if !paced
+                            .push_synced(
+                                ev_tx.as_ref(),
+                                &pcm_16k,
+                                |frame| {
+                                    if compute_pcm16_rms(frame) >= AUDIBLE_RMS_THRESHOLD {
+                                        sync_ref.note_paced_audible(REALTIME_PLAYBACK_TAIL_GUARD);
+                                    }
+                                },
+                                || sync_ref.flush_gen() != seen_flush,
+                            )
+                            .await
+                        {
                             break;
                         }
                     }
                     RealtimeEvent::PlaybackFlushed => {
+                        seen_flush = consumer_sync.flush_gen();
                         speaking = false;
                         resampler.reset();
                         paced = PacedDownlink::new(frame_bytes, frame_interval);
@@ -1581,17 +1627,24 @@ impl MuseBackend {
                     }
                 }
             }
-            if speaking {
+            if speaking && consumer_sync.flush_gen() == seen_flush {
                 let tail = resampler.flush();
                 if !tail.is_empty() {
                     let _ = paced.push(ev_tx.as_ref(), &tail).await;
                 }
                 paced.flush(ev_tx.as_ref()).await;
             }
-        });
+        }));
 
         let result = run_realtime_call(port, vc_cfg, uplink_rx, rt_ev_tx, stop_rx).await;
-        let _ = consumer.await;
+        // On local stop or error, abort the consumer immediately so no stale
+        // audio drains after teardown. On clean remote end, allow a short drain.
+        if matches!(&result, Ok(summary) if summary.reason == "remote_end" || summary.reason == "end_call_stop")
+            && let Some(handle) = consumer.take()
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
+        drop(consumer);
 
         let still_same = {
             let mut guard = state.lock().await;
