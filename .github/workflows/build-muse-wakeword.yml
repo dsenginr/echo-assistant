@@ -28,6 +28,8 @@ jobs:
             sh -eu -c '
               apk add --no-cache bash build-base curl unzip file coreutils
               cp -a /sdk /tmp/sdk
+              # Patch PyTorch headeronly Macros.h for musl libc (assert.h declares __assert_fail with `int`, not `unsigned int`).
+              sed -i '/^ET="\$SRC\/executorch"$/a sed -i "/__assert_fail/,/);/s/unsigned int/int/g" "$ET/include/torch/headeronly/macros/Macros.h"' /tmp/sdk/linux/wakeword/build.sh
               bash /tmp/sdk/linux/wakeword/build.sh --out /tmp/ww-build
               cp /tmp/ww-build/libmuse_wakeword.so /out/libmuse_wakeword.so
               cp /tmp/sdk/esp32/components/muse_wakeword/models/ATTRIBUTION.md /out/ATTRIBUTION.md
