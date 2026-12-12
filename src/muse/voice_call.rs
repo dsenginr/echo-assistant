@@ -1797,7 +1797,7 @@ mod tests {
     fn half_duplex_playing_until_adds_settle_once() {
         let now = Instant::now();
         let mut state = CallState::new(None, SystemTime::now(), now);
-        let loud = vec![0x00, 0x10].repeat(VOICE_FRAME_SAMPLES); // 40 ms @ 24 kHz
+        let loud = [0x00, 0x10].repeat(VOICE_FRAME_SAMPLES); // 40 ms @ 24 kHz
         let mut out = Vec::new();
         for _ in 0..250 {
             state.accept_audio(loud.clone(), now, &mut out);
