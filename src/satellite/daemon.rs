@@ -82,7 +82,7 @@ impl SatelliteDaemon {
         };
 
         // Dedicated non-blocking speaker playback task with real 20 ms jitter-buffer pacing.
-        let (playback_tx, playback_rx) = mpsc::channel::<PlaybackCommand>(128);
+        let (playback_tx, playback_rx) = mpsc::channel::<PlaybackCommand>(256);
         let playback_frame_bytes = self.config.pipewire.frame_bytes().max(DEFAULT_FRAME_BYTES);
         let playback_task = spawn_playback_task(
             sat.pipewire_runtime_dir.clone(),
@@ -466,9 +466,10 @@ fn update_session_state(
     frame_bytes: usize,
     uplink_tx: &mpsc::Sender<Vec<u8>>,
 ) {
-    if *current != next {
+    let prev_state = *current;
+    if prev_state != next {
         info!(
-            from = current.as_str(),
+            from = prev_state.as_str(),
             to = next.as_str(),
             reason = reason.unwrap_or(""),
             "Session state transition"
@@ -484,9 +485,12 @@ fn update_session_state(
     }
 
     if active {
-        if next == SessionState::Listening && reason == Some("barge_in") {
-            // Immediately flush queued audio and stop pw-cat on barge-in so the
-            // user hears instant cut-off when interrupting the assistant.
+        if prev_state == SessionState::Speaking
+            && next == SessionState::Listening
+            && reason == Some("barge_in")
+        {
+            // Immediately flush queued audio and stop pw-cat on mid-speech
+            // barge-in without truncating sentences that already finished.
             let _ = playback_tx.try_send(PlaybackCommand::Stop);
         }
         // Privacy invariant: only permit opening `call.sock` if a local Action button or
@@ -553,6 +557,8 @@ fn spawn_playback_task(
         let silence_frame = vec![0u8; frame_bytes.max(DEFAULT_FRAME_BYTES)];
         let max_silent_ticks: u32 = 75; // 1.5 s of silence before releasing pw-cat
         let mut silent_ticks: u32 = 0;
+        let mut last_sample: i16 = 0;
+        let mut in_silence = true;
 
         loop {
             tokio::select! {
@@ -581,35 +587,65 @@ fn spawn_playback_task(
                             jitter.clear();
                             jitter.reset_stats();
                             silent_ticks = 0;
+                            last_sample = 0;
+                            in_silence = true;
                             speaker.stop().await;
                         }
                     }
                 }
                 _ = pacer.tick() => {
-                    if let Some(pcm) = jitter.pop() {
+                    if let Some(mut pcm) = jitter.pop() {
                         silent_ticks = 0;
+                        if in_silence {
+                            fade_in_pcm16(&mut pcm, 80); // 5 ms ramp-in prevents resume clicks
+                            in_silence = false;
+                        }
+                        if pcm.len() >= 2 {
+                            let n = pcm.len();
+                            last_sample = i16::from_le_bytes([pcm[n - 2], pcm[n - 1]]);
+                        }
                         if !speaker.is_running()
                             && let Err(err) = speaker.start().await
                         {
                             warn!(%err, "Failed to start speaker playback");
                             jitter.clear();
+                            last_sample = 0;
+                            in_silence = true;
                             continue;
                         }
                         if let Err(err) = speaker.write_pcm(&pcm).await {
                             warn!(%err, "Speaker write failed; restarting playback");
+                            last_sample = 0;
+                            in_silence = true;
                             speaker.stop().await;
                         }
                     } else if speaker.is_running() {
-                        // Feed clean silence instead of starving pw-cat so brief
-                        // network/turn gaps never trigger PipeWire buffer-repeat buzz.
+                        // Feed clean silence (ramping down on the first frame) instead
+                        // of starving pw-cat so brief gaps never pop or buzz PipeWire.
                         silent_ticks += 1;
                         if silent_ticks >= max_silent_ticks {
                             silent_ticks = 0;
+                            last_sample = 0;
+                            in_silence = true;
                             speaker.stop().await;
-                        } else if let Err(err) = speaker.write_pcm(&silence_frame).await {
-                            warn!(%err, "Speaker silence write failed; stopping playback");
-                            silent_ticks = 0;
-                            speaker.stop().await;
+                        } else {
+                            let res = if !in_silence && last_sample != 0 {
+                                in_silence = true;
+                                let mut ramp = silence_frame.clone();
+                                fade_out_from_sample(&mut ramp, last_sample, 80);
+                                last_sample = 0;
+                                speaker.write_pcm(&ramp).await
+                            } else {
+                                in_silence = true;
+                                speaker.write_pcm(&silence_frame).await
+                            };
+                            if let Err(err) = res {
+                                warn!(%err, "Speaker silence write failed; stopping playback");
+                                silent_ticks = 0;
+                                last_sample = 0;
+                                in_silence = true;
+                                speaker.stop().await;
+                            }
                         }
                     }
                 }
@@ -617,6 +653,35 @@ fn spawn_playback_task(
         }
         speaker.stop().await;
     })
+}
+
+fn fade_in_pcm16(pcm: &mut [u8], ramp_samples: usize) {
+    let total = (pcm.len() / 2).min(ramp_samples);
+    if total == 0 {
+        return;
+    }
+    for i in 0..total {
+        let s = i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]);
+        let gain = (i as f32) / (total as f32);
+        let scaled = (f32::from(s) * gain).round() as i16;
+        let bytes = scaled.to_le_bytes();
+        pcm[i * 2] = bytes[0];
+        pcm[i * 2 + 1] = bytes[1];
+    }
+}
+
+fn fade_out_from_sample(pcm: &mut [u8], start_sample: i16, ramp_samples: usize) {
+    let total = (pcm.len() / 2).min(ramp_samples);
+    if total == 0 {
+        return;
+    }
+    for i in 0..total {
+        let gain = 1.0 - ((i + 1) as f32) / (total as f32);
+        let scaled = (f32::from(start_sample) * gain).round() as i16;
+        let bytes = scaled.to_le_bytes();
+        pcm[i * 2] = bytes[0];
+        pcm[i * 2 + 1] = bytes[1];
+    }
 }
 
 fn stop_uplink_capture(task: &mut Option<JoinHandle<()>>) {

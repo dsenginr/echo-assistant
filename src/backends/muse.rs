@@ -1500,17 +1500,59 @@ impl MuseBackend {
         };
 
         let (rt_ev_tx, mut rt_ev_rx) = mpsc::channel::<RealtimeEvent>(128);
-        let frame_bytes = config.pipewire.frame_bytes();
-        let frame_interval = Duration::from_millis(u64::from(config.pipewire.frame_ms));
+        let frame_bytes = config.pipewire.frame_bytes().max(2);
         let dst_rate = config.pipewire.sample_rate;
         let ev_tx = events.clone();
         let consumer_sync = Arc::clone(&playback_sync);
 
         let mut consumer = AbortOnDrop::new(tokio::spawn(async move {
-            let mut paced = PacedDownlink::new(frame_bytes, frame_interval);
+            let mut pending = Vec::<u8>::new();
             let mut resampler = StreamingSincResampler::new(VOICE_SAMPLE_RATE, dst_rate);
             let mut speaking = false;
             let mut seen_flush = consumer_sync.flush_gen();
+
+            async fn send_frames(
+                pending: &mut Vec<u8>,
+                pcm: &[u8],
+                frame_bytes: usize,
+                ev_tx: Option<&mpsc::Sender<BackendEvent>>,
+                sync: &PlaybackSync,
+                seen_flush: u64,
+            ) -> bool {
+                pending.extend_from_slice(pcm);
+                while pending.len() >= frame_bytes {
+                    if sync.flush_gen() != seen_flush {
+                        pending.clear();
+                        return true;
+                    }
+                    let frame: Vec<u8> = pending.drain(..frame_bytes).collect();
+                    if compute_pcm16_rms(&frame) >= AUDIBLE_RMS_THRESHOLD {
+                        sync.note_paced_audible(REALTIME_PLAYBACK_TAIL_GUARD);
+                    }
+                    if let Some(tx) = ev_tx
+                        && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+
+            async fn flush_frames(
+                pending: &mut Vec<u8>,
+                frame_bytes: usize,
+                ev_tx: Option<&mpsc::Sender<BackendEvent>>,
+            ) {
+                if pending.is_empty() {
+                    return;
+                }
+                let mut frame = std::mem::take(pending);
+                frame.resize(frame_bytes, 0);
+                if let Some(tx) = ev_tx {
+                    let _ = tx.send(BackendEvent::DownlinkPcm(frame)).await;
+                }
+            }
+
             while let Some(ev) = rt_ev_rx.recv().await {
                 let current_flush = consumer_sync.flush_gen();
                 if current_flush != seen_flush && !matches!(ev, RealtimeEvent::PlaybackFlushed) {
@@ -1520,12 +1562,13 @@ impl MuseBackend {
                     }
                     seen_flush = current_flush;
                     resampler.reset();
-                    paced = PacedDownlink::new(frame_bytes, frame_interval);
+                    pending.clear();
                 }
                 match ev {
                     RealtimeEvent::Ready { .. } => {
                         speaking = false;
                         resampler.reset();
+                        pending.clear();
                         consumer_sync.clear_playback();
                         if let Some(tx) = &ev_tx {
                             let _ = tx
@@ -1550,24 +1593,17 @@ impl MuseBackend {
                         if speaking {
                             let tail = resampler.flush();
                             if !tail.is_empty() {
-                                let sync_ref = &consumer_sync;
-                                let _ = paced
-                                    .push_synced(
-                                        ev_tx.as_ref(),
-                                        &tail,
-                                        |frame| {
-                                            if compute_pcm16_rms(frame) >= AUDIBLE_RMS_THRESHOLD {
-                                                sync_ref.note_paced_audible(
-                                                    REALTIME_PLAYBACK_TAIL_GUARD,
-                                                );
-                                            }
-                                        },
-                                        || sync_ref.flush_gen() != seen_flush,
-                                    )
-                                    .await;
+                                let _ = send_frames(
+                                    &mut pending,
+                                    &tail,
+                                    frame_bytes,
+                                    ev_tx.as_ref(),
+                                    &consumer_sync,
+                                    seen_flush,
+                                )
+                                .await;
                             }
-                            paced.flush(ev_tx.as_ref()).await;
-                            paced = PacedDownlink::new(frame_bytes, frame_interval);
+                            flush_frames(&mut pending, frame_bytes, ev_tx.as_ref()).await;
                             speaking = false;
                         }
                         if let Some(tx) = &ev_tx {
@@ -1595,19 +1631,15 @@ impl MuseBackend {
                                     .await;
                             }
                         }
-                        let sync_ref = &consumer_sync;
-                        if !paced
-                            .push_synced(
-                                ev_tx.as_ref(),
-                                &pcm_16k,
-                                |frame| {
-                                    if compute_pcm16_rms(frame) >= AUDIBLE_RMS_THRESHOLD {
-                                        sync_ref.note_paced_audible(REALTIME_PLAYBACK_TAIL_GUARD);
-                                    }
-                                },
-                                || sync_ref.flush_gen() != seen_flush,
-                            )
-                            .await
+                        if !send_frames(
+                            &mut pending,
+                            &pcm_16k,
+                            frame_bytes,
+                            ev_tx.as_ref(),
+                            &consumer_sync,
+                            seen_flush,
+                        )
+                        .await
                         {
                             break;
                         }
@@ -1616,7 +1648,7 @@ impl MuseBackend {
                         seen_flush = consumer_sync.flush_gen();
                         speaking = false;
                         resampler.reset();
-                        paced = PacedDownlink::new(frame_bytes, frame_interval);
+                        pending.clear();
                         if let Some(tx) = &ev_tx {
                             let _ = tx
                                 .send(BackendEvent::State {
@@ -1631,9 +1663,17 @@ impl MuseBackend {
             if speaking && consumer_sync.flush_gen() == seen_flush {
                 let tail = resampler.flush();
                 if !tail.is_empty() {
-                    let _ = paced.push(ev_tx.as_ref(), &tail).await;
+                    let _ = send_frames(
+                        &mut pending,
+                        &tail,
+                        frame_bytes,
+                        ev_tx.as_ref(),
+                        &consumer_sync,
+                        seen_flush,
+                    )
+                    .await;
                 }
-                paced.flush(ev_tx.as_ref()).await;
+                flush_frames(&mut pending, frame_bytes, ev_tx.as_ref()).await;
             }
         }));
 
