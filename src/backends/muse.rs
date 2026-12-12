@@ -1557,8 +1557,9 @@ impl MuseBackend {
                                         &tail,
                                         |frame| {
                                             if compute_pcm16_rms(frame) >= AUDIBLE_RMS_THRESHOLD {
-                                                sync_ref
-                                                    .note_paced_audible(REALTIME_PLAYBACK_TAIL_GUARD);
+                                                sync_ref.note_paced_audible(
+                                                    REALTIME_PLAYBACK_TAIL_GUARD,
+                                                );
                                             }
                                         },
                                         || sync_ref.flush_gen() != seen_flush,

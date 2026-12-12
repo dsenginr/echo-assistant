@@ -1978,8 +1978,7 @@ mod tests {
         for (src_rate, dst_rate, chunk_samples) in [(24_000, 16_000, 960), (16_000, 24_000, 320)] {
             let mut pcm = Vec::with_capacity((src_rate as usize) * 2);
             for i in 0..src_rate {
-                let s = (12_000.0
-                    * (2.0 * PI * 440.0 * f64::from(i) / f64::from(src_rate)).sin())
+                let s = (12_000.0 * (2.0 * PI * 440.0 * f64::from(i) / f64::from(src_rate)).sin())
                     as i16;
                 pcm.extend_from_slice(&s.to_le_bytes());
             }
