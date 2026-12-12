@@ -21,23 +21,29 @@ jobs:
       - name: Build libmuse_wakeword.so inside Alpine 3.21
         run: |
           mkdir -p out
-          docker run --rm \
+          docker run --rm -i \
             -v "${PWD}/muse-gadget-sdk:/sdk:ro" \
             -v "${PWD}/out:/out" \
             alpine:3.21 \
-            sh -eu -c '
-              apk add --no-cache bash build-base curl unzip file coreutils
-              cp -a /sdk /tmp/sdk
-              # Patch PyTorch headeronly Macros.h for musl libc (assert.h declares __assert_fail with `int`, not `unsigned int`).
-              sed -i '/^ET="\$SRC\/executorch"$/a sed -i "/__assert_fail/,/);/s/unsigned int/int/g" "$ET/include/torch/headeronly/macros/Macros.h"' /tmp/sdk/linux/wakeword/build.sh
-              bash /tmp/sdk/linux/wakeword/build.sh --out /tmp/ww-build
-              cp /tmp/ww-build/libmuse_wakeword.so /out/libmuse_wakeword.so
-              cp /tmp/sdk/esp32/components/muse_wakeword/models/ATTRIBUTION.md /out/ATTRIBUTION.md
-              file /out/libmuse_wakeword.so
-              ls -lh /out/libmuse_wakeword.so
-              sha256sum /out/libmuse_wakeword.so > /out/SHA256SUMS.txt
-              cat /out/SHA256SUMS.txt
-            '
+            sh -eu <<'EOF'
+          apk add --no-cache bash build-base curl unzip file coreutils python3
+          cp -a /sdk /tmp/sdk
+          python3 - <<'PY'
+          p = "/tmp/sdk/linux/wakeword/build.sh"
+          s = open(p).read()
+          needle = 'ET="$SRC/executorch"'
+          patch = needle + '\npython3 -c \'import os, re; f=os.environ["ET"]+"/include/torch/headeronly/macros/Macros.h"; t=open(f).read(); open(f,"w").write(re.sub(r"(__assert_fail\\s*\\([^)]*)unsigned int", r"\\1int", t))\''
+          assert needle in s, "needle not found"
+          open(p, "w").write(s.replace(needle, "export " + patch, 1))
+          PY
+          bash /tmp/sdk/linux/wakeword/build.sh --out /tmp/ww-build
+          cp /tmp/ww-build/libmuse_wakeword.so /out/libmuse_wakeword.so
+          cp /tmp/sdk/esp32/components/muse_wakeword/models/ATTRIBUTION.md /out/ATTRIBUTION.md
+          file /out/libmuse_wakeword.so
+          ls -lh /out/libmuse_wakeword.so
+          sha256sum /out/libmuse_wakeword.so > /out/SHA256SUMS.txt
+          cat /out/SHA256SUMS.txt
+          EOF
 
       - name: Upload libmuse_wakeword.so artifact
         uses: actions/upload-artifact@v4
