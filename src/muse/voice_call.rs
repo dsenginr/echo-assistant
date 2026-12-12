@@ -13,6 +13,7 @@
 //! teardown).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::f64::consts::PI;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -462,6 +463,141 @@ pub fn resample_24k_to_16k(pcm_24k: &[u8]) -> Vec<u8> {
     resample_pcm16_bytes(pcm_24k, VOICE_SAMPLE_RATE, 16_000)
 }
 
+const STREAM_SINC_HALF_TAPS: usize = 12;
+const STREAM_SINC_CUTOFF_GUARD: f64 = 0.95;
+
+#[inline]
+fn stream_sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 {
+        1.0
+    } else {
+        let px = PI * x;
+        px.sin() / px
+    }
+}
+
+#[inline]
+fn stream_blackman(u: f64) -> f64 {
+    0.42 + 0.5 * (PI * u).cos() + 0.08 * (2.0 * PI * u).cos()
+}
+
+/// Stateful Blackman-windowed sinc resampler for continuous mono PCM16LE
+/// streams (preserves overlap history and fractional sample phase across
+/// chunk boundaries so realtime audio has no clicks or dropped samples).
+#[derive(Debug, Clone)]
+pub struct StreamingSincResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    step: f64,
+    cutoff: f64,
+    buf: Vec<i16>,
+    pos: f64,
+    carry_byte: Option<u8>,
+}
+
+impl StreamingSincResampler {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let step = if dst_rate == 0 {
+            1.0
+        } else {
+            f64::from(src_rate) / f64::from(dst_rate)
+        };
+        let cutoff = if src_rate == 0 {
+            STREAM_SINC_CUTOFF_GUARD
+        } else {
+            (f64::from(dst_rate) / f64::from(src_rate)).min(1.0) * STREAM_SINC_CUTOFF_GUARD
+        };
+        Self {
+            src_rate,
+            dst_rate,
+            step,
+            cutoff,
+            buf: vec![0; STREAM_SINC_HALF_TAPS],
+            pos: STREAM_SINC_HALF_TAPS as f64,
+            carry_byte: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.resize(STREAM_SINC_HALF_TAPS, 0);
+        self.pos = STREAM_SINC_HALF_TAPS as f64;
+        self.carry_byte = None;
+    }
+
+    pub fn push(&mut self, pcm_le: &[u8]) -> Vec<u8> {
+        if self.src_rate == self.dst_rate || self.src_rate == 0 || self.dst_rate == 0 {
+            return pcm_le.to_vec();
+        }
+        let mut iter = pcm_le.iter().copied();
+        if let Some(prev) = self.carry_byte.take() {
+            if let Some(next) = iter.next() {
+                self.buf.push(i16::from_le_bytes([prev, next]));
+            } else {
+                self.carry_byte = Some(prev);
+                return Vec::new();
+            }
+        }
+        while let Some(lo) = iter.next() {
+            if let Some(hi) = iter.next() {
+                self.buf.push(i16::from_le_bytes([lo, hi]));
+            } else {
+                self.carry_byte = Some(lo);
+            }
+        }
+        self.drain_ready()
+    }
+
+    pub fn flush(&mut self) -> Vec<u8> {
+        if self.src_rate == self.dst_rate || self.src_rate == 0 || self.dst_rate == 0 {
+            self.reset();
+            return Vec::new();
+        }
+        self.buf.resize(self.buf.len() + STREAM_SINC_HALF_TAPS, 0);
+        let out = self.drain_ready();
+        self.reset();
+        out
+    }
+
+    fn drain_ready(&mut self) -> Vec<u8> {
+        let half_i = STREAM_SINC_HALF_TAPS as isize;
+        let half_f = STREAM_SINC_HALF_TAPS as f64;
+        let mut out = Vec::new();
+        while self.pos + half_f < (self.buf.len() as f64) {
+            let center = self.pos.floor() as isize;
+            let start = (center - half_i + 1).max(0);
+            let end = (center + half_i).min((self.buf.len() - 1) as isize);
+
+            let mut acc = 0.0_f64;
+            let mut weight_sum = 0.0_f64;
+            for j in start..=end {
+                let delta = self.pos - (j as f64);
+                let u = delta / half_f;
+                if u.abs() >= 1.0 {
+                    continue;
+                }
+                let w = stream_sinc(delta * self.cutoff) * stream_blackman(u);
+                acc += f64::from(self.buf[j as usize]) * w;
+                weight_sum += w;
+            }
+            let val = if weight_sum.abs() > 1e-12 {
+                acc / weight_sum
+            } else {
+                0.0
+            };
+            let sample = val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+            self.pos += self.step;
+        }
+        let drop_n = ((self.pos.floor() as isize) - half_i).max(0) as usize;
+        if drop_n > 0 {
+            self.buf.drain(..drop_n);
+            self.pos -= drop_n as f64;
+        }
+        out
+    }
+}
+
 /// Format a `SystemTime` as ISO-8601 UTC with millisecond precision (`+00:00`),
 /// matching Python's `datetime.now(timezone.utc).isoformat(timespec="milliseconds")`.
 pub fn format_utc_millis(t: SystemTime) -> String {
@@ -744,7 +880,10 @@ impl CallState {
     fn is_gated(&self, half_duplex: bool, now: Instant) -> bool {
         self.remote_ended
             || self.held
-            || (half_duplex && self.playing_until.is_some_and(|until| now < until))
+            || (half_duplex
+                && self
+                    .playing_until
+                    .is_some_and(|until| now < until + SETTLE_DURATION))
     }
 
     fn confirm_session(&mut self, event: &Value, now: Instant) -> Result<(), VoiceCallError> {
@@ -1012,7 +1151,7 @@ impl CallState {
         if audible {
             self.last_activity = now;
             let base = self.playing_until.map_or(now, |u| u.max(now));
-            self.playing_until = Some(base + Duration::from_millis(duration_ms) + SETTLE_DURATION);
+            self.playing_until = Some(base + Duration::from_millis(duration_ms));
         }
         out_events.push(RealtimeEvent::Audio24k(pcm));
     }
@@ -1652,5 +1791,41 @@ mod tests {
         let summary = call_task.await.unwrap().unwrap();
         assert_eq!(summary.reason, "idle_timeout");
         assert!(summary.end_call_acknowledged);
+    }
+
+    #[test]
+    fn half_duplex_playing_until_adds_settle_once() {
+        let now = Instant::now();
+        let mut state = CallState::new(None, SystemTime::now(), now);
+        let loud = vec![0x00, 0x10].repeat(VOICE_FRAME_SAMPLES); // 40 ms @ 24 kHz
+        let mut out = Vec::new();
+        for _ in 0..250 {
+            state.accept_audio(loud.clone(), now, &mut out);
+        }
+        // 250 * 40 ms = 10.0 s of speech + 250 ms settle once = 10.25 s (NOT 72.5 s!).
+        assert!(state.is_gated(true, now + Duration::from_millis(10_200)));
+        assert!(!state.is_gated(true, now + Duration::from_millis(10_300)));
+    }
+
+    #[test]
+    fn streaming_resampler_is_continuous_across_chunks() {
+        let mut pcm_24k = Vec::with_capacity(24_000 * 2);
+        for i in 0..24_000 {
+            let s = (12_000.0 * (2.0 * PI * 440.0 * (i as f64) / 24_000.0).sin()) as i16;
+            pcm_24k.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut whole = StreamingSincResampler::new(24_000, 16_000);
+        let mut ref_out = whole.push(&pcm_24k);
+        ref_out.extend_from_slice(&whole.flush());
+
+        let mut chunked = StreamingSincResampler::new(24_000, 16_000);
+        let mut chunk_out = Vec::new();
+        for chunk in pcm_24k.chunks(960 * 2) {
+            chunk_out.extend_from_slice(&chunked.push(chunk));
+        }
+        chunk_out.extend_from_slice(&chunked.flush());
+
+        assert_eq!(ref_out, chunk_out);
+        assert!((chunk_out.len() as isize - (16_000 * 2) as isize).abs() <= 4);
     }
 }

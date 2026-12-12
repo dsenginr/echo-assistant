@@ -45,7 +45,7 @@ use crate::muse::service::{HttpAccount, LinkServe, MuseService, ServiceConfig, S
 use crate::muse::state::StateStore;
 use crate::muse::turn::{MuseTurn, ReplayScope, ReplyReader, TurnOptions};
 use crate::muse::voice_call::{
-    RealtimeEvent, VoiceCallConfig, VoiceCallPort, resample_16k_to_24k, resample_24k_to_16k,
+    RealtimeEvent, StreamingSincResampler, VOICE_SAMPLE_RATE, VoiceCallConfig, VoiceCallPort,
     run_realtime_call,
 };
 use crate::protocol::{SessionState, compute_pcm16_rms};
@@ -794,6 +794,7 @@ struct MuseState {
     listen_timer: Option<JoinHandle<()>>,
     realtime_uplink: Option<mpsc::Sender<Vec<u8>>>,
     realtime_stop: Option<watch::Sender<bool>>,
+    uplink_resampler: StreamingSincResampler,
 }
 
 /// Muse Q&A voice backend implementing [`VoiceBackend`].
@@ -842,6 +843,10 @@ impl MuseBackend {
                 listen_timer: None,
                 realtime_uplink: None,
                 realtime_stop: None,
+                uplink_resampler: StreamingSincResampler::new(
+                    config.pipewire.sample_rate,
+                    VOICE_SAMPLE_RATE,
+                ),
             })),
             vad_blanking: Duration::ZERO,
             min_speech_frames: 0,
@@ -1490,18 +1495,21 @@ impl MuseBackend {
             ..VoiceCallConfig::default()
         };
 
-        let (rt_ev_tx, mut rt_ev_rx) = mpsc::channel::<RealtimeEvent>(64);
+        let (rt_ev_tx, mut rt_ev_rx) = mpsc::channel::<RealtimeEvent>(512);
         let frame_bytes = config.pipewire.frame_bytes();
         let frame_interval = Duration::from_millis(u64::from(config.pipewire.frame_ms));
+        let dst_rate = config.pipewire.sample_rate;
         let ev_tx = events.clone();
 
         let consumer = tokio::spawn(async move {
             let mut paced = PacedDownlink::new(frame_bytes, frame_interval);
+            let mut resampler = StreamingSincResampler::new(VOICE_SAMPLE_RATE, dst_rate);
             let mut speaking = false;
             while let Some(ev) = rt_ev_rx.recv().await {
                 match ev {
                     RealtimeEvent::Ready { .. } => {
                         speaking = false;
+                        resampler.reset();
                         if let Some(tx) = &ev_tx {
                             let _ = tx
                                 .send(BackendEvent::State {
@@ -1523,7 +1531,12 @@ impl MuseBackend {
                     }
                     RealtimeEvent::Working(false) => {
                         if speaking {
+                            let tail = resampler.flush();
+                            if !tail.is_empty() {
+                                let _ = paced.push(ev_tx.as_ref(), &tail).await;
+                            }
                             paced.flush(ev_tx.as_ref()).await;
+                            paced = PacedDownlink::new(frame_bytes, frame_interval);
                             speaking = false;
                         }
                         if let Some(tx) = &ev_tx {
@@ -1536,10 +1549,7 @@ impl MuseBackend {
                         }
                     }
                     RealtimeEvent::Audio24k(pcm_24k) => {
-                        let pcm_16k =
-                            tokio::task::spawn_blocking(move || resample_24k_to_16k(&pcm_24k))
-                                .await
-                                .unwrap_or_default();
+                        let pcm_16k = resampler.push(&pcm_24k);
                         if pcm_16k.is_empty() {
                             continue;
                         }
@@ -1560,6 +1570,7 @@ impl MuseBackend {
                     }
                     RealtimeEvent::PlaybackFlushed => {
                         speaking = false;
+                        resampler.reset();
                         paced = PacedDownlink::new(frame_bytes, frame_interval);
                         if let Some(tx) = &ev_tx {
                             let _ = tx
@@ -1573,6 +1584,10 @@ impl MuseBackend {
                 }
             }
             if speaking {
+                let tail = resampler.flush();
+                if !tail.is_empty() {
+                    let _ = paced.push(ev_tx.as_ref(), &tail).await;
+                }
                 paced.flush(ev_tx.as_ref()).await;
             }
         });
@@ -1668,6 +1683,7 @@ impl VoiceBackend for MuseBackend {
                     let call_gen = guard.call_gen;
                     guard.call_active = true;
                     guard.busy = false;
+                    guard.uplink_resampler.reset();
                     let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(64);
                     let (stop_tx, stop_rx) = watch::channel(false);
                     guard.realtime_uplink = Some(uplink_tx);
@@ -1822,15 +1838,17 @@ impl VoiceBackend for MuseBackend {
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             if self.config.backends.muse.mode == MuseMode::Realtime {
-                let tx = {
-                    let guard = self.state.lock().await;
+                let (tx, pcm_24k) = {
+                    let mut guard = self.state.lock().await;
                     if !guard.call_active || guard.muted {
                         return Ok(());
                     }
-                    guard.realtime_uplink.clone()
+                    let pcm_24k = guard.uplink_resampler.push(&pcm);
+                    (guard.realtime_uplink.clone(), pcm_24k)
                 };
-                if let Some(tx) = tx {
-                    let pcm_24k = resample_16k_to_24k(&pcm);
+                if let Some(tx) = tx
+                    && !pcm_24k.is_empty()
+                {
                     let _ = tx.try_send(pcm_24k);
                 }
                 return Ok(());
