@@ -175,6 +175,7 @@ pub struct PacedDownlink {
     prebuffer_frames: usize,
     pending: Vec<u8>,
     sent_frames: usize,
+    next_deadline: Option<tokio::time::Instant>,
 }
 
 impl PacedDownlink {
@@ -185,6 +186,7 @@ impl PacedDownlink {
             prebuffer_frames: TTS_PREBUFFER_FRAMES,
             pending: Vec::new(),
             sent_frames: 0,
+            next_deadline: None,
         }
     }
 
@@ -194,15 +196,23 @@ impl PacedDownlink {
         self.pending.extend_from_slice(pcm);
         while self.pending.len() >= self.frame_bytes {
             let frame: Vec<u8> = self.pending.drain(..self.frame_bytes).collect();
+            if self.sent_frames >= self.prebuffer_frames {
+                let now = tokio::time::Instant::now();
+                let deadline = match self.next_deadline {
+                    Some(d) if d + self.frame_interval * 4 >= now => d,
+                    _ => now,
+                };
+                if deadline > now {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                self.next_deadline = Some(deadline + self.frame_interval);
+            }
             if let Some(tx) = events
                 && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
             {
                 return false;
             }
             self.sent_frames += 1;
-            if self.sent_frames > self.prebuffer_frames {
-                tokio::time::sleep(self.frame_interval).await;
-            }
         }
         true
     }
