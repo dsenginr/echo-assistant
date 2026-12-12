@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 /// Default prefill depth before playback starts (5 frames = 100 ms at 20 ms/frame).
 pub const DEFAULT_PREFILL_FRAMES: usize = 5;
 
-/// Default maximum buffered frames before dropping oldest (25 frames = 500 ms at 20 ms/frame).
-pub const DEFAULT_MAX_FRAMES: usize = 25;
+/// Default maximum buffered frames before dropping oldest (150 frames = 3.0 s at 20 ms/frame).
+pub const DEFAULT_MAX_FRAMES: usize = 150;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JitterStats {
@@ -105,6 +105,10 @@ impl AudioJitterBuffer {
     pub fn stats(&self) -> JitterStats {
         self.stats
     }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = JitterStats::default();
+    }
 }
 
 #[cfg(test)]
@@ -115,7 +119,7 @@ mod tests {
     fn waits_for_prefill_before_releasing_frames() {
         let mut jb = AudioJitterBuffer::default();
         assert_eq!(jb.prefill_frames(), 5);
-        assert_eq!(jb.max_frames(), 25);
+        assert_eq!(jb.max_frames(), 150);
         assert!(!jb.is_primed());
 
         for i in 1u8..=4 {
