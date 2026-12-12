@@ -1288,7 +1288,7 @@ mod tests {
             .run_command(CMD_GET_VOLUME.into(), json!({}), None)
             .await;
         assert_eq!(ok["ok"], json!(true));
-        assert_eq!(ok["payload"]["volume"], json!(45));
+        assert_eq!(ok["payload"]["volume"], json!(5));
 
         // Disabled built-in command and arbitrary commands are refused.
         for blocked in [
