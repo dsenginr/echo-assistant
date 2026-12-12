@@ -68,6 +68,13 @@ impl RingController {
             }
             return Ok(any_written);
         }
+        if state == SessionState::Error {
+            // Stop looping call animations before flashing the finite error
+            // animation so the ring does not keep spinning after the flash.
+            for anim in ["act_speaking", "act_listening", "act_thinking"] {
+                let _ = self.send_command(&format!("stop {anim}\n"));
+            }
+        }
         self.send_command(Self::command_for_state(state))
     }
 
@@ -659,11 +666,24 @@ impl EarconPlayer {
         &self.binary_path
     }
 
+    /// Map logical dotdot earcon names to Nura's `/run/biscuit-earcon/paths`
+    /// activity names (passing unknown names through verbatim).
+    pub fn resolve_earcon_name(name: &str) -> &str {
+        match name {
+            "wake" => "start_listening",
+            "wake_word" => "wake_word_detected",
+            "thinking" => "stt_text",
+            "error" | "timeout" => "pipeline_error",
+            "alarm" => "timer_ringing",
+            other => other,
+        }
+    }
+
     pub fn play(&self, name: &str) {
         if !self.enabled {
             return;
         }
-        let trimmed = name.trim();
+        let trimmed = Self::resolve_earcon_name(name.trim());
         if trimmed.is_empty()
             || !trimmed
                 .chars()
@@ -740,6 +760,13 @@ mod tests {
         assert_eq!(
             RingController::command_for_state(SessionState::Error),
             "play act_error 3\n"
+        );
+        assert_eq!(EarconPlayer::resolve_earcon_name("wake"), "start_listening");
+        assert_eq!(EarconPlayer::resolve_earcon_name("error"), "pipeline_error");
+        assert_eq!(EarconPlayer::resolve_earcon_name("alarm"), "timer_ringing");
+        assert_eq!(
+            EarconPlayer::resolve_earcon_name("bt_connected"),
+            "bt_connected"
         );
     }
 

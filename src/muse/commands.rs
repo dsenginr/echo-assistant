@@ -903,24 +903,50 @@ impl DotCommandHandler {
     }
 
     async fn handle_set_volume(&self, params: &Map<String, Value>) -> Value {
-        let Some(raw) = params.get("volume") else {
+        let raw = params
+            .get("volume")
+            .or_else(|| params.get("level"))
+            .or_else(|| params.get("percent"));
+        let Some(raw) = raw else {
+            warn!(
+                keys = ?params.keys().collect::<Vec<_>>(),
+                "dot.set_volume rejected: missing volume parameter"
+            );
             return err_json("missing required parameter `volume` (integer 0..100)");
         };
-        let Some(vol_u64) = raw.as_u64() else {
-            return err_json("`volume` must be an integer from 0 to 100");
+        let parsed = if let Some(v) = raw.as_u64() {
+            u8::try_from(v).ok()
+        } else if let Some(f) = raw.as_f64() {
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=100.0).contains(&f) {
+                Some(f as u8)
+            } else {
+                None
+            }
+        } else if let Some(s) = raw.as_str() {
+            s.trim()
+                .trim_end_matches('%')
+                .parse::<u8>()
+                .ok()
+                .filter(|&v| v <= 100)
+        } else {
+            None
         };
-        let Ok(level) = u8::try_from(vol_u64) else {
+        let Some(level) = parsed.filter(|&v| v <= 100) else {
+            warn!("dot.set_volume rejected: invalid volume value");
             return err_json("`volume` must be between 0 and 100");
         };
-        if level > 100 {
-            return err_json("`volume` must be between 0 and 100");
-        }
         let volume = Arc::clone(&self.volume);
         let res = tokio::task::spawn_blocking(move || volume.set_volume(level)).await;
         match res {
             Ok(Ok(())) => ok_json(json!({ "volume": level })),
-            Ok(Err(msg)) => err_json(&msg),
-            Err(err) => err_json(&format!("volume task failed: {err}")),
+            Ok(Err(msg)) => {
+                warn!(error = %msg, "dot.set_volume failed");
+                err_json(&msg)
+            }
+            Err(err) => {
+                warn!(error = %err, "dot.set_volume task failed");
+                err_json(&format!("volume task failed: {err}"))
+            }
         }
     }
 

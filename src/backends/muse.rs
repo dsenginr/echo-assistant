@@ -48,7 +48,7 @@ use crate::muse::voice_call::{
     RealtimeEvent, VoiceCallConfig, VoiceCallPort, resample_16k_to_24k, resample_24k_to_16k,
     run_realtime_call,
 };
-use crate::protocol::SessionState;
+use crate::protocol::{SessionState, compute_pcm16_rms};
 use crate::satellite::hardware::{MuteWatcher, RingController};
 
 /// Earcon emitted when a Muse voice session starts listening.
@@ -71,6 +71,12 @@ const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_millis(250);
 const SINC_HALF_TAPS: isize = 16;
 /// Slight low-pass guard band when downsampling so the transition band clears Nyquist.
 const SINC_CUTOFF_GUARD: f64 = 0.95;
+/// Uplink blanking window after entering `Listening` so wake earcons,
+/// `call.sock` DSP startup transients, and speaker reverb tails do not trigger VAD.
+const VAD_BLANKING_AFTER_LISTEN: Duration = Duration::from_millis(750);
+/// Minimum number of voiced (above-threshold) 20 ms frames required before a
+/// captured turns-mode utterance is uploaded to Muse (~240 ms of speech).
+const MIN_SPEECH_FRAMES: usize = 12;
 
 // ---------------------------------------------------------------------------
 // Audio decoding (symphonia MP3) and windowed-sinc resampling
@@ -476,7 +482,11 @@ impl SessionRuntime for LiveMuseRuntime {
             svc_cfg.guide = Some(guide);
             svc_cfg.commands = commands_v2_schema(&muse_cfg.commands);
 
-            let service = MuseService::new(svc_cfg, identity, account, LinkServe::new(handler))
+            let mut serve = LinkServe::new(handler);
+            if muse_cfg.mode == MuseMode::Realtime {
+                serve = serve.with_app_id("hatch-web");
+            }
+            let service = MuseService::new(svc_cfg, identity, account, serve)
                 .map_err(|e| BackendError::Runtime(format!("Muse service config invalid: {e}")))?;
             let active_rx = service.active_session();
             let stop = service.stop_handle();
@@ -775,6 +785,9 @@ struct MuseState {
     muted: bool,
     busy: bool,
     speech_seen: bool,
+    voiced_frames: usize,
+    in_follow_up: bool,
+    ignore_uplink_until: Option<Instant>,
     vad: UtteranceVad,
     replay_scope: ReplayScope,
     turn_task: Option<JoinHandle<()>>,
@@ -788,12 +801,17 @@ pub struct MuseBackend {
     config: AppConfig,
     runtime: Arc<dyn SessionRuntime>,
     state: Arc<Mutex<MuseState>>,
+    vad_blanking: Duration,
+    min_speech_frames: usize,
 }
 
 impl MuseBackend {
     pub fn new(config: AppConfig, dotenv_path: Option<PathBuf>) -> Self {
         let runtime = Arc::new(LiveMuseRuntime::new(config.clone(), dotenv_path));
-        Self::with_runtime(config, runtime)
+        let mut backend = Self::with_runtime(config, runtime);
+        backend.vad_blanking = VAD_BLANKING_AFTER_LISTEN;
+        backend.min_speech_frames = MIN_SPEECH_FRAMES;
+        backend
     }
 
     pub(crate) fn with_runtime(config: AppConfig, runtime: Arc<dyn SessionRuntime>) -> Self {
@@ -815,6 +833,9 @@ impl MuseBackend {
                 muted: false,
                 busy: false,
                 speech_seen: false,
+                voiced_frames: 0,
+                in_follow_up: false,
+                ignore_uplink_until: None,
                 vad,
                 replay_scope: ReplayScope::default(),
                 turn_task: None,
@@ -822,6 +843,8 @@ impl MuseBackend {
                 realtime_uplink: None,
                 realtime_stop: None,
             })),
+            vad_blanking: Duration::ZERO,
+            min_speech_frames: 0,
         }
     }
 
@@ -889,11 +912,13 @@ impl MuseBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         config: AppConfig,
         runtime: Arc<dyn SessionRuntime>,
         state: Arc<Mutex<MuseState>>,
         call_gen: u64,
+        vad_blanking: Duration,
         utterance_pcm: Vec<u8>,
         replay_scope: ReplayScope,
         events: Option<mpsc::Sender<BackendEvent>>,
@@ -917,6 +942,13 @@ impl MuseBackend {
                 guard.busy = false;
                 guard.vad.reset();
                 guard.speech_seen = false;
+                guard.voiced_frames = 0;
+                guard.in_follow_up = true;
+                guard.ignore_uplink_until = if vad_blanking.is_zero() {
+                    None
+                } else {
+                    Some(Instant::now() + vad_blanking)
+                };
                 if let Some(prev) = guard.listen_timer.take() {
                     prev.abort();
                 }
@@ -1445,6 +1477,11 @@ impl MuseBackend {
             MuseChat::Main => None,
             MuseChat::Dedicated => runtime.resolve_chat_id().await.ok().flatten(),
         };
+        info!(
+            has_thread_id = thread_id.is_some(),
+            half_duplex = m.realtime_half_duplex,
+            "Starting Muse realtime voice call"
+        );
         let vc_cfg = VoiceCallConfig {
             thread_id,
             half_duplex: m.realtime_half_duplex,
@@ -1699,6 +1736,13 @@ impl VoiceBackend for MuseBackend {
                 guard.call_active = true;
                 guard.busy = false;
                 guard.speech_seen = false;
+                guard.voiced_frames = 0;
+                guard.in_follow_up = false;
+                guard.ignore_uplink_until = if self.vad_blanking.is_zero() {
+                    None
+                } else {
+                    Some(Instant::now() + self.vad_blanking)
+                };
                 guard.vad.reset();
                 let events = guard.events.clone();
                 let no_speech =
@@ -1796,6 +1840,15 @@ impl VoiceBackend for MuseBackend {
             if !guard.call_active || guard.muted || guard.busy {
                 return Ok(());
             }
+            if let Some(until) = guard.ignore_uplink_until {
+                if Instant::now() < until {
+                    return Ok(());
+                }
+                guard.ignore_uplink_until = None;
+            }
+            if compute_pcm16_rms(&pcm) >= self.config.backends.muse.vad_rms_threshold {
+                guard.voiced_frames = guard.voiced_frames.saturating_add(1);
+            }
             let utterance = guard.vad.push_frame(&pcm);
             if guard.vad.state() == VadState::Collecting && !guard.speech_seen {
                 guard.speech_seen = true;
@@ -1804,6 +1857,50 @@ impl VoiceBackend for MuseBackend {
                 }
             }
             if let Some(utterance_pcm) = utterance {
+                let voiced_frames = guard.voiced_frames;
+                guard.voiced_frames = 0;
+                if voiced_frames < self.min_speech_frames {
+                    debug!(
+                        voiced_frames,
+                        min_speech_frames = self.min_speech_frames,
+                        "Discarding brief noise burst below minimum speech duration"
+                    );
+                    guard.speech_seen = false;
+                    guard.vad.reset();
+                    let call_gen = guard.call_gen;
+                    let events = guard.events.clone();
+                    let (timeout_sec, reason) = if guard.in_follow_up {
+                        (self.config.backends.muse.follow_up_sec, "follow_up_timeout")
+                    } else {
+                        (
+                            self.config.backends.muse.no_speech_timeout_sec,
+                            "no_speech_timeout",
+                        )
+                    };
+                    if timeout_sec > 0.0 {
+                        guard.listen_timer = Some(Self::spawn_listen_timeout(
+                            Arc::clone(&self.state),
+                            events,
+                            call_gen,
+                            Duration::from_secs_f64(timeout_sec),
+                            reason,
+                        ));
+                    }
+                    return Ok(());
+                }
+                let bytes_per_sec = u64::from(self.config.pipewire.sample_rate)
+                    * u64::from(self.config.pipewire.channels)
+                    * 2;
+                let utterance_ms = (utterance_pcm.len() as u64)
+                    .saturating_mul(1000)
+                    .checked_div(bytes_per_sec)
+                    .unwrap_or(0);
+                info!(
+                    utterance_ms,
+                    voiced_frames,
+                    pcm_bytes = utterance_pcm.len(),
+                    "Captured Muse voice utterance"
+                );
                 guard.busy = true;
                 guard.speech_seen = true;
                 if let Some(timer) = guard.listen_timer.take() {
@@ -1815,12 +1912,14 @@ impl VoiceBackend for MuseBackend {
                 let config = self.config.clone();
                 let runtime = Arc::clone(&self.runtime);
                 let state = Arc::clone(&self.state);
+                let vad_blanking = self.vad_blanking;
                 guard.turn_task = Some(tokio::spawn(async move {
                     Self::run_turn(
                         config,
                         runtime,
                         state,
                         call_gen,
+                        vad_blanking,
                         utterance_pcm,
                         replay_scope,
                         events,
@@ -1837,6 +1936,7 @@ impl VoiceBackend for MuseBackend {
             let mut guard = self.state.lock().await;
             guard.muted = muted;
             if muted {
+                guard.voiced_frames = 0;
                 guard.vad.reset();
             }
             Ok(())
